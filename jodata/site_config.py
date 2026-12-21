@@ -99,4 +99,4 @@ def load(path):
 
 @lru_cache(maxsize=1)
 def local():
-    return load(Path(__file__).resolve().parent.parent/"site-config.local.json")
+    return load(Path(__file__).resolve().parent.parent/"berichte"/"site-config.local.json")

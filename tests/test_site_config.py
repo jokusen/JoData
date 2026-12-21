@@ -57,3 +57,4 @@ class SiteConfigTests(unittest.TestCase):
             self.assertEqual(local(),fixture())
             self.assertEqual(local(),fixture())
             reader.assert_called_once()
+            self.assertEqual(reader.call_args.args[0].parts[-2:],("berichte","site-config.local.json"))
