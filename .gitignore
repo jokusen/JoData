@@ -1,0 +1,13 @@
+__pycache__/
+*.py[cod]
+.venv/
+.env
+.env.*
+*.sqlite*
+*.db
+*.log
+berichte/
+werkzeuge/
+config.local.*
+*.pem
+*.key

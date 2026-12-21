@@ -1,0 +1,24 @@
+# JoData
+
+Open-source modules for data inventory, duplicate discovery and storage organisation within the Jo-System.
+
+**Development status:** portable analysis core, not the complete installed JoData application. This repository does not yet contain a production scheduler, a deletion executor or machine-specific storage policies.
+
+## Run the tests
+
+Python 3.11 or newer; standard library only.
+
+    python3 -m unittest discover -s tests -v
+
+## Current modules
+
+- `jodata.duplicate_pages`: a bounded priority pass followed by a keyset sweep of exact hash groups in a SQLite catalog. Distinct inodes are counted; aliases alone are not duplicate groups. The SQL fragment is trusted caller code, not an external input. The cursor is planning state only.
+- `jodata.recovery_plan`: validates a separately pinned recovery manifest against the original intent records supplied by a trusted local adapter. It does not grant authorization, execute deletion or change files.
+
+All test fixtures are synthetic. Hash equality is evidence of content identity, not permission to remove any copy. Deployment requires separate local checks of file identity, references, independent keepers, health and explicit authority.
+
+Machine-specific configuration, file catalogs, backups, logs, credentials and raw data remain outside this repository. No hardware access or live deletion occurs in CI.
+
+Existing project overview: https://github.com/jokusen/Jo-System
+
+License: MIT.
