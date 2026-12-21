@@ -39,9 +39,59 @@ def paths(values, *, allow_root=False):
             and len(set(values)) == len(values))
 
 
+WORKER_PATHS = {"home", "reports", "historical_manifests", "private_origin",
+                "intake", "control_owner_source", "pack_rclone", "oauth_config",
+                "oauth_rclone", "reconstruct_source"}
+WORKER_PATH_LISTS = {"reconstruct_targets", "music_roots", "du_roots", "du_detail"}
+WORKER_KEYS = WORKER_PATHS | WORKER_PATH_LISTS | {
+    "compare_volumes", "indexed_roots", "drive_root_id", "seagate_approval", "cache_root",
+    "device_serials", "health_files", "cycle7_frozen_pin", "large_reference_pin"}
+
+
+def validate_worker(config):
+    if not isinstance(config,dict) or set(config)!=WORKER_KEYS:
+        raise ValueError("SITE_WORKER_SCHEMA")
+    if not all(absolute(config[k]) and config[k]!="/" for k in WORKER_PATHS|{"cache_root"}):
+        raise ValueError("SITE_WORKER_PATH")
+    if not all(paths(config[k]) for k in WORKER_PATH_LISTS):
+        raise ValueError("SITE_WORKER_PATHS")
+    volumes=config["compare_volumes"]
+    if (not isinstance(volumes,dict) or not volumes or
+            not all(isinstance(k,str) and k and isinstance(v,list) and len(v)==2
+                    and absolute(v[0]) and isinstance(v[1],str) and v[1] for k,v in volumes.items())):
+        raise ValueError("SITE_WORKER_VOLUMES")
+    roots=config["indexed_roots"]
+    if (not isinstance(roots,dict) or not roots or
+            not all(absolute(k) and k!="/" and isinstance(v,str) and v for k,v in roots.items())):
+        raise ValueError("SITE_WORKER_INDEX")
+    serials=config["device_serials"]
+    if (not isinstance(serials,dict) or not serials or
+            not all(isinstance(k,str) and k and isinstance(v,str) and re.fullmatch(r"[A-Za-z0-9._-]{1,128}",v)
+                    for k,v in serials.items())):
+        raise ValueError("SITE_WORKER_SERIALS")
+    health=config["health_files"]
+    if (not isinstance(health,dict) or set(health)!={"system","usb","sata"} or
+            not all(isinstance(v,str) and re.fullmatch(r"attrlog\.[A-Za-z0-9_.-]+\.(?:nvme|ata)\.csv",v)
+                    and ".." not in v for v in health.values())):
+        raise ValueError("SITE_WORKER_HEALTH")
+    for k in ("cycle7_frozen_pin","large_reference_pin"):
+        if not isinstance(config[k],str) or not re.fullmatch(r"[a-f0-9]{64}",config[k]):
+            raise ValueError("SITE_WORKER_PIN")
+    for k in ("drive_root_id","seagate_approval"):
+        if not isinstance(config[k],str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,256}",config[k]):
+            raise ValueError("SITE_WORKER_IDENTIFIER")
+    return config
+
+
 def validate(config):
-    if (not isinstance(config, dict) or set(config) != KEYS
-            or config["schema"] != "jodata-site-v1"):
+    if not isinstance(config,dict):
+        raise ValueError("SITE_SCHEMA")
+    schema=config.get("schema")
+    if schema=="jodata-site-v1" and set(config)==KEYS:
+        pass
+    elif schema=="jodata-site-v2" and set(config)==KEYS|{"worker"}:
+        validate_worker(config["worker"])
+    else:
         raise ValueError("SITE_SCHEMA")
     for key in ("default_roots", "forbidden_scan_roots", "audit_roots"):
         if not paths(config[key], allow_root=(key == "forbidden_scan_roots")):
@@ -70,6 +120,15 @@ def validate(config):
             or type(legacy["uid"]) is not int or legacy["uid"]<=0
             or not isinstance(legacy["pin"],str) or not re.fullmatch(r"[a-f0-9]{64}",legacy["pin"])):
         raise ValueError("SITE_LEGACY")
+    if schema=="jodata-site-v2":
+        worker=config["worker"]
+        if set(worker["device_serials"])!=set(media)-{"NVMe_OS"}:
+            raise ValueError("SITE_WORKER_SERIAL_SCOPE")
+        if not all(role in media and any(Path(p).is_relative_to(Path(r)) for r in sources.get(role,[]))
+                   for p,role in worker["indexed_roots"].items()):
+            raise ValueError("SITE_WORKER_INDEX_SCOPE")
+        if not any(worker["intake"] in roots for roots in sources.values()):
+            raise ValueError("SITE_WORKER_INTAKE_SCOPE")
     return config
 
 
