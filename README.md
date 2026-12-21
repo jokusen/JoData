@@ -2,13 +2,22 @@
 
 Open-source modules for data inventory, duplicate discovery and storage organisation within the Jo-System.
 
-**Development status:** portable analysis core, not the complete installed JoData application. This repository contains portable execution logic, not the production scheduler, local authorization adapter or machine-specific storage policies.
+**Development status:** portable core and application source, including the worker scheduler and local adapter implementations. Real site configuration, historical host reports, deployment grants, hardware state and unrelated legacy one-off scripts are intentionally excluded. This is not a pre-authorized production installation.
 
 ## Run the tests
 
-Python 3.11 or newer; standard library only.
+Core: Python 3.11 or newer; standard library only.
 
     python3 -m unittest discover -s tests -v
+
+The application integration suite uses a temporary Linux site with seven synthetic storage roles. It requires Pillow, Poppler, Tesseract English, FFmpeg and DejaVu Sans. On a suitable Linux development or hosted CI environment:
+
+    python3 -B ci/run_runtime_tests.py
+
+The application suite runs 415 software tests. The 27 original host-evidence checks (including real OCR and historical storage reports) remain separate local acceptance requirements. The test runner checks parent-process external command and network audit events; it is not an OS-level security sandbox.
+
+`runtime/` is the canonical portable application source. The test runner stages the core package under the existing runtime name `jodata_core` to avoid its historical `jodata.py` module name collision. The worker must not be started against actual disks from the synthetic site. Historical hardware and cleanup helpers are included only where required by the existing software test or release scope; do not invoke them on real hardware without a separate approved local procedure. No real grants are included.
+
 
 ## Current modules
 

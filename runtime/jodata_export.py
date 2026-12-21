@@ -1,0 +1,115 @@
+"""Owned CSV staging and bounded housekeeping. Linux only."""
+from contextlib import contextmanager
+import ctypes
+import fcntl
+from itertools import islice
+import os
+from pathlib import Path
+import re
+import stat
+import subprocess
+import time
+import uuid
+
+STAGING = ".jodata-csv-staging"
+NAMES = re.compile(r"export-[0-9a-f]{32}\.ready")
+HEADER = b"Quelldatei,Inventarbereich,Prioritaet,Pruefgrund,Groesse_Bytes,Schutzbelegstatus"
+MIN_AGE = 86400
+MAX_TOTAL = 512 * 1024**2
+MAX_FILES = 12
+DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+
+@contextmanager
+def export_lock(reports):
+    fd = os.open(reports, DIR_FLAGS)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield fd
+    finally:
+        os.close(fd)
+
+def stage_fd(parent, *, create=False):
+    if create:
+        try:
+            os.mkdir(STAGING,0o700,dir_fd=parent)
+        except FileExistsError:
+            pass
+    fd = os.open(STAGING,DIR_FLAGS,dir_fd=parent)
+    st = os.fstat(fd)
+    if st.st_uid!=os.getuid() or stat.S_IMODE(st.st_mode)!=0o700 or st.st_dev!=os.fstat(parent).st_dev:
+        os.close(fd)
+        raise ValueError("Unexpected staging directory identity")
+    return fd
+
+def publish(stream, parent, name):
+    """Link only the completed, fsynced anonymous inode, then atomically switch the export."""
+    stage = stage_fd(parent,create=True)
+    temporary = f"export-{uuid.uuid4().hex}.ready".encode()
+    try:
+        libc = ctypes.CDLL(None,use_errno=True)
+        source = f"/proc/self/fd/{stream.fileno()}".encode()
+        if libc.linkat(-100,source,stage,temporary,0x400)!=0:  # AT_FDCWD, AT_SYMLINK_FOLLOW
+            error = ctypes.get_errno()
+            raise OSError(error,os.strerror(error))
+        try:
+            os.replace(temporary,name,src_dir_fd=stage,dst_dir_fd=parent)
+        finally:
+            try:
+                os.unlink(temporary,dir_fd=stage)
+            except FileNotFoundError:
+                pass
+        os.fsync(stage)
+        os.fsync(parent)
+    finally:
+        os.close(stage)
+
+def unused(path):
+    try:
+        proc = subprocess.run(["lsof","-nP","--",str(path)],capture_output=True,timeout=3)
+        return proc.returncode==1 and not proc.stdout and not proc.stderr
+    except (OSError,subprocess.SubprocessError):
+        return False
+
+def cleanup(reports, *, clock=time.time):
+    """Only files published into our private staging area may be discarded."""
+    result = {"removed":0,"allocated_bytes":0,"reclaimed_bytes":0}
+    if not (Path(reports)/STAGING).exists():
+        return result
+    with export_lock(reports) as parent:
+        fd = stage_fd(parent)
+        try:
+            fs = os.fstatvfs(parent)
+            before = fs.f_bavail*fs.f_frsize
+            with os.scandir(fd) as entries:
+                names = [entry.name for entry in islice(entries, 64)]
+            for name in names:
+                if result["removed"] >= MAX_FILES:
+                    break
+                if not NAMES.fullmatch(name):
+                    continue
+                info=os.stat(name,dir_fd=fd,follow_symlinks=False)
+                if (not stat.S_ISREG(info.st_mode) or info.st_dev!=os.fstat(fd).st_dev
+                        or info.st_uid!=os.getuid() or info.st_nlink!=1
+                        or clock()-info.st_mtime<MIN_AGE
+                        or result["allocated_bytes"]+info.st_blocks*512>MAX_TOTAL):
+                    continue
+                file=os.open(name,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK,dir_fd=fd)
+                with os.fdopen(file,"rb") as stream:
+                    if os.fstat(stream.fileno())!=info or stream.readline(256).strip()!=HEADER:
+                        continue
+                if not unused(Path(reports)/STAGING/name):
+                    continue
+                current=os.stat(name,dir_fd=fd,follow_symlinks=False)
+                if (current.st_dev,current.st_ino,current.st_size,current.st_mtime_ns,current.st_ctime_ns,current.st_nlink)!=(
+                        info.st_dev,info.st_ino,info.st_size,info.st_mtime_ns,info.st_ctime_ns,info.st_nlink):
+                    continue
+                os.unlink(name,dir_fd=fd)
+                result["removed"]+=1
+                result["allocated_bytes"]+=info.st_blocks*512
+            if result["removed"]:
+                os.fsync(fd)
+            fs=os.fstatvfs(parent)
+            result["reclaimed_bytes"]=min(result["allocated_bytes"],max(0,fs.f_bavail*fs.f_frsize-before))
+        finally:
+            os.close(fd)
+    return result
