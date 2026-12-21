@@ -19,6 +19,10 @@ Python 3.11 or newer; standard library only.
 
 - `jodata.execution`: journaled retirement through a trusted local adapter, including fresh content and reference checks, durable intent and result records, and explicit handling of interrupted attempts. It is not a standalone cleanup command. The adapter supplies the authenticated approval, independent media, health and scoped-directory proofs.
 
+- `jodata.manifest`: exact hash-bound batch manifest validation with caller-supplied source roots, keeper roles and limits.
+- `jodata.file_proof`: read-only scoped file digests, mount identity checks and independent-device verification.
+- `jodata.approval_io`: private, exclusive grant and journal IO; registration requires explicit operator authority and the owner lock.
+
 All test fixtures are synthetic. Hash equality is evidence of content identity, not permission to remove any copy. Deployment requires separate local checks of file identity, references, independent keepers, health and explicit authority.
 
 Machine-specific configuration, file catalogs, backups, logs, credentials and raw data remain outside this repository. No hardware access or live deletion occurs in CI.
