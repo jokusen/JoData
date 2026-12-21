@@ -22,3 +22,20 @@ jobs:
           persist-credentials: false
       - name: Standard-library tests
         run: python3 -m unittest discover -s tests -v
+
+  portable-application:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      PYTHONDONTWRITEBYTECODE: "1"
+    steps:
+      - name: Checkout exact revision
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Install distribution test dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends python3-pil poppler-utils tesseract-ocr tesseract-ocr-eng ffmpeg fonts-dejavu-core
+      - name: Run isolated application tests
+        run: /usr/bin/python3 -B ci/run_runtime_tests.py

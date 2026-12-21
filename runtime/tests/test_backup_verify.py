@@ -1,0 +1,200 @@
+import hashlib
+import json
+from pathlib import Path
+import os
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
+import autopilot
+import backup_verify as b
+
+
+class BackupVerifyTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp=tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.base=Path(self.tmp.name)
+        self.root=self.base/"scope"
+        self.root.mkdir()
+        self.reports=self.base/"reports"
+        self.reports.mkdir(mode=0o700)
+        self.reports.chmod(0o700)
+        self.db=autopilot.database(self.base/"catalog.sqlite3")
+        self.addCleanup(self.db.close)
+
+    def media(self, src, internal, usb, *, distinct=True):
+        realdev=src.stat().st_dev
+        # Fake IDs are for unit-test logic only. Live uses findmnt UUIDs
+        # and true fstat device numbers.
+        return {
+            "WD30_RO":{"root":str(src),"uuid":"fake-src","device":realdev,
+                       "role":"source"},
+            "Toshiba_SATA":{"root":str(internal),"uuid":"fake-int",
+                            "device":realdev+11 if distinct else realdev,
+                            "role":"internal"},
+            "WD20EARX_USB":{"root":str(usb),"uuid":"fake-usb",
+                            "device":realdev+22 if distinct else realdev,
+                            "role":"supplemental_unqualified"},
+        }
+
+    def test_bounded_real_hash_three_media_with_simulated_identity(self):
+        src=self.base/"wd";internal=self.base/"toshiba";usb=self.base/"usb"
+        for p in (src,internal,usb):
+            p.mkdir()
+            (p/"critical.db").write_bytes(b"TEST-CRITICAL-CONTENT")
+        payload=b"TEST-CRITICAL-CONTENT"
+        entry={"source":str(src/"critical.db"),
+               "destinations":{"Toshiba_SATA":str(internal/"critical.db"),
+                               "WD20EARX_USB":str(usb/"critical.db")},
+               "sha256":hashlib.sha256(payload).hexdigest(),
+               "bytes":len(payload)}
+        media=self.media(src,internal,usb)
+        original=b.checked_digest
+        def fake_device_digest(path, root, size, deadline, device):
+            return original(path,root,size,deadline,os.stat(root).st_dev)
+        with patch.object(b,"checked_digest",side_effect=fake_device_digest):
+            result=b.proof_existing(entry,media,__import__('time').monotonic()+10,4096)
+        self.assertEqual("FRESH_THREE_MEDIA_SHA256_MATCH_USB_UNQUALIFIED",result["status"])
+        self.assertTrue(result["sha256_matches_manifest"])
+        self.assertTrue(result["external_usb_not_qualified_as_only_long_term_backup"])
+        self.assertEqual(payload,(src/"critical.db").read_bytes())
+
+    def test_mismatched_usb_copy_fails_closed(self):
+        src=self.base/"wd";internal=self.base/"toshiba";usb=self.base/"usb"
+        for p in (src,internal,usb):p.mkdir()
+        payload=b"AAA"
+        for p in (src,internal): (p/"one.db").write_bytes(payload)
+        (usb/"one.db").write_bytes(b"BBB")
+        entry={"source":str(src/"one.db"),"destinations":{
+            "Toshiba_SATA":str(internal/"one.db"),"WD20EARX_USB":str(usb/"one.db")},
+            "sha256":hashlib.sha256(payload).hexdigest(),"bytes":3}
+        original=b.checked_digest
+        with patch.object(b,"checked_digest",side_effect=lambda path,root,size,deadline,dev:
+                          original(path,root,size,deadline,os.stat(root).st_dev)):
+            result=b.proof_existing(entry,self.media(src,internal,usb),
+                                   __import__('time').monotonic()+10,4096)
+        self.assertEqual("CONTENT_MISMATCH_NO_BACKUP_APPROVAL",result["status"])
+
+    def test_same_physical_device_never_counts_as_independent(self):
+        src=self.base/"wd";internal=self.base/"toshiba";usb=self.base/"usb"
+        for p in (src,internal,usb):p.mkdir()
+        entry={"source":str(src/"x"),"destinations":{"Toshiba_SATA":str(internal/"x"),
+            "WD20EARX_USB":str(usb/"x")},"sha256":"0"*64,"bytes":1}
+        result=b.proof_existing(entry,self.media(src,internal,usb,distinct=False),
+                               __import__('time').monotonic()+10,4096)
+        self.assertEqual("NOT_PHYSICALLY_DISTINCT",result["status"])
+
+    def test_symlink_target_rejected_even_if_correct_bytes(self):
+        outside=self.base/"secret"
+        outside.write_bytes(b"important")
+        self.root.joinpath("file").symlink_to(outside)
+        with self.assertRaises((OSError,ValueError)):
+            b.checked_digest(str(self.root/"file"),str(self.root),len(b"important"),
+                             __import__('time').monotonic()+10,self.root.stat().st_dev)
+
+    def test_no_parent_traversal_and_report_scoping(self):
+        for value in ("../outside","/etc/passwd","folder/../else",""):
+            self.assertFalse(b.rel_safe(value))
+        self.assertTrue(b.rel_safe("sub/important.pdf"))
+        self.assertFalse(b.within("/etc/passwd",str(self.root)))
+
+    def test_audit_never_approves_deletion_without_matching_manifests(self):
+        (self.root/"JoStage.qxw").write_text("active original")
+        autopilot.scan(self.db,[str(self.root)],max_files=30,max_seconds=10)
+        with patch.object(b,"manifest_records",return_value=[]):
+            report=b.audit(self.db,reports=self.reports,media={},
+                           max_current=4,max_archives=1,seconds=5)
+        self.assertEqual([],report["archived_p0_samples"])
+        self.assertFalse(report["backup_approved"])
+        self.assertFalse(report["deletion_approved"])
+
+    def test_manifest_requires_known_status_and_expected_roots(self):
+        src=self.base/"wd";internal=self.base/"to";usb=self.base/"us"
+        for x in (src,internal,usb):x.mkdir()
+        m=b.MANIFESTS
+        filename=next(iter(m))
+        payload={"state":"UNVERIFIED","source":str(src),"destinations":{
+            "Toshiba_SATA":str(internal),"WD20EARX_USB":str(usb)},
+            "manifest":[{"relative_path":"important.db","bytes":10,
+                         "sha256":"c"*64}]}
+        (self.reports/filename).write_text(json.dumps(payload))
+        valid={"WD30_RO":{"root":str(src)},
+               "Toshiba_SATA":{"root":str(internal)},
+               "WD20EARX_USB":{"root":str(usb)}}
+        self.assertEqual([],b.manifest_records(reports=self.reports,verified=valid))
+        payload["state"]=m[filename]
+        (self.reports/filename).write_text(json.dumps(payload))
+        self.assertEqual(1,len(b.manifest_records(reports=self.reports,verified=valid)))
+
+    def test_temporary_restore_round_trip_without_named_file(self):
+        internal=self.base/"toshiba"
+        internal.mkdir()
+        payload=b"RESTORE PROBE"*256
+        target=internal/"data.db"
+        target.write_bytes(payload)
+        entry={"source":str(self.root/"data.db"),
+               "destinations":{"Toshiba_SATA":str(target)},
+               "bytes":len(payload),"sha256":hashlib.sha256(payload).hexdigest()}
+        # Synthetic different st_dev for unit tests only; live checks actual UUID
+        # and three separate real filesystems.
+        m={"Toshiba_SATA":{"root":str(internal),
+            "device":internal.stat().st_dev+42,"uuid":"test"}}
+        from enrich import open_checked as real_open
+        def mocked_open(root,path,device,size,mtime):
+            return real_open(root,path,internal.stat().st_dev,size,mtime)
+        original_files=set(self.reports.iterdir())
+        with patch.object(b.enrich,"open_checked",side_effect=mocked_open):
+            result=b.temp_restore_from_toshiba(entry,m,
+                 __import__('time').monotonic()+10,reports=self.reports)
+        self.assertEqual("TEMPORARY_FILE_RESTORED_AND_REHASHED",result["status"])
+        self.assertEqual(len(payload),result["bytes"])
+        self.assertFalse(result["restored_persistently"])
+        self.assertEqual(original_files,set(self.reports.iterdir()))
+        self.assertEqual(payload,target.read_bytes())
+
+    def test_temporary_restore_rejects_bad_expected_digest(self):
+        internal=self.base/"toshiba"
+        internal.mkdir()
+        target=internal/"x.db"
+        target.write_bytes(b"test restored contents")
+        entry={"source":str(self.root/"x.db"),
+               "destinations":{"Toshiba_SATA":str(target)},
+               "bytes":target.stat().st_size,"sha256":"0"*64}
+        m={"Toshiba_SATA":{"root":str(internal),
+            "device":internal.stat().st_dev+12,"uuid":"test"}}
+        from enrich import open_checked as real_open
+        def mocked_open(root,path,device,size,mtime):
+            return real_open(root,path,internal.stat().st_dev,size,mtime)
+        with patch.object(b.enrich,"open_checked",side_effect=mocked_open):
+            result=b.temp_restore_from_toshiba(entry,m,
+                 __import__('time').monotonic()+10,reports=self.reports)
+        self.assertEqual("RESTORED_HASH_MISMATCH",result["status"])
+        self.assertEqual([],list(self.reports.iterdir()))
+
+    def test_restore_not_attempted_on_unapproved_source(self):
+        media={"Toshiba_SATA":{"root":str(self.root),
+               "device":self.root.stat().st_dev}}
+        # Same device as reports; must not be regarded as a distinct restore test.
+        entry={"bytes":4,"destinations":{"Toshiba_SATA":str(self.root/"x")},
+               "sha256":"0"*64}
+        result=b.temp_restore_from_toshiba(entry,media,
+                __import__('time').monotonic()+10,reports=self.reports)
+        self.assertEqual("RESTORE_MEDIA_SEPARATION_FAILED",result["status"])
+
+    def test_report_private_and_contains_no_release(self):
+        report={"generated_utc":"now","policy":b.GUARD,
+                "current_p0_checked":[],"archived_p0_samples":[],
+                "counts":{"current":{},"archive":{}},"backup_approved":False}
+        b.write_report(report,self.reports)
+        for name in ("schutzkopien_stichprobe.json","schutzkopien_stichprobe.html"):
+            p=self.reports/name
+            self.assertEqual(0o600,p.stat().st_mode&0o777)
+        self.assertFalse(json.loads((self.reports/"schutzkopien_stichprobe.json").read_text())
+                         ["backup_approved"])
+
+
+if __name__=="__main__":
+    unittest.main()

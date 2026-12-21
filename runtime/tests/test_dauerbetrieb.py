@@ -1,0 +1,152 @@
+import json
+import os
+from pathlib import Path
+import sqlite3
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import daueraufgaben as tasks
+import dauerbetrieb as scheduler
+
+
+class DurableQueueTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.report_dir = Path(self.tmp.name)
+        self.path = self.report_dir / "jobs.sqlite3"
+        self.db = scheduler.connect(self.path)
+        self.addCleanup(self.db.close)
+        self.clock = 10000
+        scheduler.register(self.db, {
+            "volume": ("inventory", 0, 60, 0),
+            "approved": ("inventory", 1, 70, 0),
+            "safe": ("inventory", 2, 80, 0),
+        }, self.clock)
+
+    def tick(self, dispatch):
+        return scheduler.tick(self.db, dispatch, now=lambda: self.clock)
+
+    def job(self, name):
+        return self.db.execute("SELECT * FROM jobs WHERE name=?", (name,)).fetchone()
+
+    def test_media_and_approval_wait_without_blocking_safe_work(self):
+        captured = []
+        outcomes = {"volume": "WAIT_MEDIA", "approved": "WAIT_APPROVAL", "safe": "DONE"}
+
+        def work(name, progress):
+            captured.append(name)
+            return outcomes[name], {"cursor": 123}
+
+        for _ in range(3):
+            self.tick(work)
+        self.assertEqual(captured, ["volume", "approved", "safe"])
+        self.assertEqual(self.job("volume")["due"], self.clock + 180)
+        scheduler.wake(self.db, "inventory", self.clock)
+        self.assertEqual(self.job("approved")["due"], self.clock + 900)
+        self.clock += 180
+        self.assertEqual(self.tick(lambda n, p: ("CONTINUE", p)), ("volume", "CONTINUE"))
+        self.assertEqual(self.tick(work)[0], "safe")
+        self.assertEqual(json.loads(self.job("volume")["progress"]), {"cursor": 123})
+
+    def test_interruption_keeps_checkpoint_after_reopen(self):
+        self.tick(lambda name, progress: ("CONTINUE", {"cursor": 7}))
+        self.clock += 1
+        self.assertEqual(scheduler.claim(self.db, self.clock)["name"], "volume")
+        with scheduler.connect(self.path) as restarted:
+            result = scheduler.tick(restarted, lambda name, progress:
+                                    ("DONE", {"recovered": progress["cursor"]}),
+                                    now=lambda: self.clock)
+            self.assertEqual(result, ("volume", "DONE"))
+        row = self.job("volume")
+        self.assertEqual(row["interrupted"], 1)
+        self.assertEqual(row["attempts"], 3)
+        self.assertEqual(json.loads(row["progress"]), {"recovered": 7})
+
+    def test_error_backoff_and_no_private_exception_in_report(self):
+        def failing(name, progress):
+            raise OSError("/private/file")
+        self.assertEqual(self.tick(failing), ("volume", "RETRY"))
+        self.assertEqual(self.job("volume")["due"], self.clock + 60)
+        self.assertEqual(self.tick(lambda n, p: ("DONE", p)), ("approved", "DONE"))
+        scheduler.report(self.db, self.report_dir)
+        text = (self.report_dir / "dauerbetrieb.json").read_text()
+        self.assertIn("OSError", text)
+        self.assertNotIn("/private/file", text)
+        self.assertEqual((self.report_dir / "dauerbetrieb.html").stat().st_mode & 0o777, 0o600)
+
+    def test_daily_counts_only_incremental_successful_hashes(self):
+        name = "sha256/probe"
+        scheduler.register(self.db, {name: ("analyse", 0, 60, 0)}, self.clock)
+        scheduler.finish(self.db, self.job(name), "CONTINUE", {"cursor": 3, "confirmed": 2}, self.clock)
+        scheduler.finish(self.db, self.job(name), "RETRY", {"cursor": 3, "confirmed": 2}, self.clock)
+        scheduler.finish(self.db, self.job(name), "CONTINUE", {"cursor": 9, "confirmed": 3}, self.clock)
+        scheduler.finish(self.db, self.job(name), "DONE", {"cursor": 0, "confirmed": 4}, self.clock)
+        value = self.db.execute("SELECT value FROM daily_work WHERE metric='confirmed'").fetchone()[0]
+        self.assertEqual(value, 4)
+
+    def test_real_identity_failure_returns_wait_and_preserves_cursor(self):
+        with patch.object(tasks, "catalog") as catalog, patch.object(tasks, "mounted", return_value=None):
+            state, result = tasks.dispatch("inventur/WD30_RO", {"cursor": 18})
+        self.assertEqual(state, "WAIT_MEDIA")
+        self.assertEqual(result["cursor"], 18)
+
+    def test_rescue_accepts_historical_table_without_rowid(self):
+        from contextlib import closing
+        import autopilot
+        history = self.report_dir / "gaps.sqlite3"
+        with closing(sqlite3.connect(history)) as db, db:
+            db.execute("CREATE TABLE gaps(path TEXT PRIMARY KEY,size INTEGER,sha256 TEXT) WITHOUT ROWID")
+            db.executemany("INSERT INTO gaps VALUES(?,100,NULL)",
+                           ((f"old/{index:02}.pdf",) for index in range(45)))
+        test_catalog = self.report_dir / "work.sqlite3"
+        with closing(autopilot.database(test_catalog)) as db, db:
+            tasks.space_optimizer.setup(db)
+            db.execute("INSERT INTO scopes VALUES('/test',1,7,'now',NULL,'SCANNING',0)")
+            db.execute("INSERT INTO files VALUES('/test/old/39.pdf','/test',7,100,3,'39.pdf','PDF')")
+            with patch.object(tasks.compare_gaps, "GAPS", history), patch.object(
+                    tasks, "confirmed_media", return_value={"WD30_RO": (Path("/test"), "id", 1)}):
+                state, progress = tasks.rescue_slice(db, {})
+                self.assertEqual(state, "CONTINUE")
+                self.assertEqual(progress["after_path"], "old/39.pdf")
+                self.assertEqual(progress["candidate_paths_by_evidence"], {"PFADENDE_UND_GROESSE": 1})
+                state, progress = tasks.rescue_slice(db, progress)
+                self.assertEqual(state, "DONE")
+                self.assertEqual(progress["candidate_gaps"], 1)
+
+    def test_large_hash_priority_requires_size_match_on_another_device(self):
+        import autopilot
+        with autopilot.database(self.report_dir / "large.sqlite3") as db:
+            tasks.space_optimizer.setup(db)
+            db.execute("CREATE INDEX dauer_size ON files(size)")
+            db.executemany("INSERT INTO scopes VALUES(?,?,7,'now',NULL,'COMPLETE',0)",
+                           (("/source", 1), ("/other", 2), ("/same", 1)))
+            files = [("/source", "medium", 200), ("/source", "large", 450),
+                     ("/source", "same", 500), ("/same", "same", 500),
+                     ("/other", "match-large", 450), ("/other", "match-medium", 200)]
+            db.executemany("INSERT INTO files VALUES(?,?,7,?,3,?,'')",
+                           ((root + "/" + name, root, mib * 1024**2, name)
+                            for root, name, mib in files))
+            rows = tasks.large_cross_disk_candidates(db, ["/source"])
+            self.assertEqual([row[1] for row in rows], ["/source/large", "/source/medium"])
+
+    def test_ft_search_is_literal_and_checks_current_generation(self):
+        test_catalog = self.report_dir / "catalog.sqlite3"
+        import autopilot
+        with autopilot.database(test_catalog) as db:
+            tasks.setup_content(db)
+            db.execute("INSERT INTO scopes VALUES('/test',1,7,'now',NULL,'SCANNING',0)")
+            db.execute("INSERT INTO files VALUES('/test/a','/test',7,2,3,'a','Text')")
+            db.execute("INSERT INTO dauer_content VALUES('/test/a',1,1,2,3,4,'[]','Text','OK',NULL)")
+            db.execute("INSERT INTO dauer_fts(rowid,path,body) VALUES(1,'/test/a','Rechnung Test')")
+        with patch.object(autopilot, "DATABASE", test_catalog):
+            self.assertEqual(tasks.search("Rechnung")[0]["path"], "/test/a")
+            self.assertEqual(tasks.search('Test" OR hidden'), [])
+            with sqlite3.connect(test_catalog) as db:
+                db.execute("UPDATE scopes SET generation=8")
+            self.assertEqual(tasks.search("Rechnung"), [])
+
+
+if __name__ == "__main__":
+    unittest.main()

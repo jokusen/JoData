@@ -1,0 +1,342 @@
+#!/usr/bin/env python3
+"""Durable, bounded scheduler for the JoData user services."""
+
+import argparse
+from contextlib import closing
+import fcntl
+from html import escape
+import json
+import os
+from pathlib import Path
+import sqlite3
+import subprocess
+import sys
+import time
+
+import autopilot
+import daueraufgaben as tasks
+import jodata_workload_guard as workload_guard
+import genehmigte_kopie
+import genehmigte_dublettencharge
+import dubletten_zyklen
+import genehmigte_nvme_bereinigung
+
+REPORTS = autopilot.REPORTS
+QUEUE = REPORTS / "aufgaben.sqlite3"
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS jobs (
+    name TEXT PRIMARY KEY, group_name TEXT NOT NULL, priority INTEGER NOT NULL,
+    interval INTEGER NOT NULL, due INTEGER NOT NULL,
+    state TEXT NOT NULL DEFAULT 'READY', attempts INTEGER NOT NULL DEFAULT 0,
+    failures INTEGER NOT NULL DEFAULT 0, interrupted INTEGER NOT NULL DEFAULT 0,
+    last_started INTEGER, last_finished INTEGER,
+    progress TEXT NOT NULL DEFAULT '{}'
+);
+CREATE INDEX IF NOT EXISTS jobs_due ON jobs(due);
+CREATE TABLE IF NOT EXISTS daily_work (
+    day TEXT NOT NULL, metric TEXT NOT NULL, value INTEGER NOT NULL,
+    PRIMARY KEY(day, metric)
+);
+"""
+STATES = {"DONE", "CONTINUE", "WAIT_MEDIA", "WAIT_APPROVAL", "WAIT_PROOF", "WAIT_RESOURCES", "RETRY"}
+
+
+def connect(path=QUEUE):
+    db = sqlite3.connect(path, timeout=10)
+    db.row_factory = sqlite3.Row
+    os.chmod(path, 0o600)
+    db.execute("PRAGMA journal_mode=WAL")
+    db.executescript(SCHEMA)
+    return db
+
+
+def register(db, specs, now):
+    with db:
+        db.executemany("""
+            INSERT INTO jobs (name,group_name,priority,interval,due) VALUES(?,?,?,?,?)
+            ON CONFLICT(name) DO UPDATE SET group_name=excluded.group_name,
+                priority=excluded.priority, interval=excluded.interval
+            WHERE jobs.group_name!=excluded.group_name OR jobs.priority!=excluded.priority
+                OR jobs.interval!=excluded.interval
+        """, ((name, group, priority, interval, now + delay)
+              for name, (group, priority, interval, delay) in specs.items()))
+
+
+def wake(db, group, now):
+    with db:
+        db.execute("""UPDATE jobs SET due=min(due,?) WHERE group_name=? AND state='DONE'
+                   AND last_finished + interval/2 <= ?""", (now, group, now))
+
+
+def database_job_names():
+    return {f"projekt-datenbank/{i}": f"projekt-db-archiv/{i}"
+            for i in range(len(tasks.project_backup_jobs.DATABASES))}
+
+
+def wake_database(db, name, now):
+    """Advance exactly one completed, already eligible capture; preserve all progress."""
+    if name not in database_job_names():
+        raise ValueError("unknown database capture")
+    with db:
+        return db.execute("""UPDATE jobs SET due=min(due,?)
+            WHERE name=? AND group_name='backups' AND state='DONE'
+            AND last_finished + interval/2 <= ? AND due>?""",
+            (now,name,now,now)).rowcount
+
+
+def advance_backup_dependency(db, job, state, progress, now):
+    """Part of finish's existing atomic queue transaction. No direct dispatch."""
+    if state != "DONE":
+        return
+    name=job["name"]
+    mapping=database_job_names()
+    target=None
+    if name in mapping:
+        target=mapping[name]
+    elif name in mapping.values() and progress.get("restore_verified") is True:
+        target="projekt-kontrollarchiv"
+    elif name=="projekt-kontrollarchiv":
+        previous=json.loads(job["progress"])
+        old=previous.get("missing")
+        new=progress.get("missing")
+        verified=progress.get("restore_verified")
+        if (type(old) is list and type(new) is list
+                and all(type(x) is str for x in old+new)
+                and type(verified) is int and verified>0
+                and progress.get("coverage") in ("PARTIAL","VERIFIED_ARTIFACTS_COMPLETE")
+                and isinstance(progress.get("manifest"),str)):
+            missing=lambda rows: {i for i in range(len(mapping))
+                if f"compressed-database-{i}" in rows or f"compressed-database-{i}-stale" in rows}
+            updates=progress.get("cloud_database_updates")
+            reference=progress.get("cloud_reference_generation")
+            cloud=db.execute("SELECT state,progress FROM jobs WHERE name=?",
+                             ("projekt-cloud/JoData-Kontrollzustand",)).fetchone()
+            fresh=False
+            if (cloud and cloud["state"]=="DONE" and type(updates) is list and updates
+                    and all(type(i) is int and 0<=i<len(mapping) for i in updates)
+                    and len(updates)==len(set(updates)) and isinstance(reference,str)):
+                proof=json.loads(cloud["progress"])
+                fresh=(proof.get("generation")==reference and proof.get("external_verified") is True
+                       and proof.get("restore_verified") is True)
+            if missing(old)-missing(new) or fresh:
+                # Earlier upload only when coverage actually improves. Never reset
+                # an unfinished/pinned generation, a failure, or an approval.
+                db.execute("""UPDATE jobs SET due=min(due,?) WHERE name=?
+                    AND group_name='backups' AND state='DONE'""",
+                    (now,"projekt-cloud/JoData-Kontrollzustand"))
+    if target:
+        db.execute("""UPDATE jobs SET due=min(due,?) WHERE name=?
+            AND group_name='backups' AND state IN ('DONE','WAIT_PROOF')""",(now,target))
+
+
+def recover(db, now):
+    """Called only after gaining the lock held for the entire worker tick."""
+    with db:
+        return db.execute("""
+            UPDATE jobs SET state='RETRY', due=?, interrupted=interrupted+1
+            WHERE state='RUNNING'
+        """, (now,)).rowcount
+
+
+def claim(db, now):
+    with db:
+        job = db.execute("""
+            SELECT * FROM jobs WHERE due<=? AND state!='RUNNING'
+            ORDER BY CASE WHEN priority=0 THEN 0 ELSE 1 END, (priority * 45 + due), due, name LIMIT 1
+        """, (now,)).fetchone()
+        if job:
+            db.execute("""
+                UPDATE jobs SET state='RUNNING',attempts=attempts+1,last_started=? WHERE name=?
+            """, (now, job["name"]))
+    return job
+
+
+def work_metrics(job, state, progress):
+    operation = job["name"].split("/", 1)[0]
+    if state not in {"DONE", "CONTINUE"}:
+        return {}
+    if operation == "inventur":
+        return {"inventoried": progress.get("new_metadata_entries", progress.get("indexed", 0))}
+    if operation in {"export-temp-aufraeumen","projekt-transportcache"}:
+        return {"reclaimed_bytes": progress.get("reclaimed_bytes", 0)}
+    if operation not in {"sha256", "inhalt"}:
+        return {}
+    previous = json.loads(job["progress"])
+    field = "confirmed" if operation == "sha256" else "classified"
+    baseline = previous.get(field, 0) if previous.get("cursor") else 0
+    return {field: progress.get(field, 0) - baseline}
+
+
+def finish(db, job, state, progress, now):
+    if state not in STATES:
+        raise ValueError("invalid job outcome")
+    failures = job["failures"] + 1 if state == "RETRY" else 0
+    delay = {
+        "DONE": job["interval"], "CONTINUE": 1, "WAIT_MEDIA": 180,
+        "WAIT_APPROVAL": 900, "WAIT_PROOF": 300, "WAIT_RESOURCES": 300,
+        "RETRY": min(3600, 30 * 2 ** min(failures, 7)),
+    }[state]
+    if state=="WAIT_APPROVAL" and job["name"] in {"migration-ausfuehrung","bereinigung-ausfuehrung"}:
+        delay = 3600
+    if job["name"]=="datenzentrale" and state=="RETRY":
+        delay = max(delay, min(21600, 900 * 2 ** min(failures-1, 5)))
+    with db:
+        db.execute("""
+            UPDATE jobs SET state=?,due=?,failures=?,last_finished=?,progress=? WHERE name=?
+        """, (state, now + delay, failures, now, json.dumps(progress, ensure_ascii=False),
+              job["name"]))
+        advance_backup_dependency(db,job,state,progress,now)
+        day = time.strftime("%Y-%m-%d", time.localtime(now))
+        db.executemany("""
+            INSERT INTO daily_work(day,metric,value) VALUES(?,?,?)
+            ON CONFLICT(day,metric) DO UPDATE SET value=daily_work.value+excluded.value
+        """, ((day, metric, value) for metric, value in work_metrics(job, state, progress).items()
+              if value > 0))
+
+
+def snapshot(db):
+    rows = []
+    for row in db.execute("SELECT * FROM jobs ORDER BY priority,name"):
+        value = dict(row)
+        value["progress"] = json.loads(value["progress"])
+        rows.append(value)
+    day = time.strftime("%Y-%m-%d")
+    metrics = dict(db.execute("SELECT metric,value FROM daily_work WHERE day=?", (day,)))
+    return {"updated": autopilot.stamp(), "jobs": rows, "daily_work": {"day": day, **metrics}}
+
+
+def report(db, reports=REPORTS):
+    value = snapshot(db)
+    autopilot.atomic_private(reports / "dauerbetrieb.json",
+                             json.dumps(value, ensure_ascii=False, indent=2) + "\n")
+    labels = {
+        "READY": "Bereit", "RUNNING": "Läuft", "CONTINUE": "Wird fortgesetzt",
+        "DONE": "Letzte Etappe fertig", "WAIT_MEDIA": "Wartet auf Medium",
+        "WAIT_APPROVAL": "Wartet auf Freigabe", "WAIT_PROOF": "Wartet auf Nachweis", "WAIT_RESOURCES": "Wartet auf Systemressourcen",
+        "RETRY": "Erneuter Versuch geplant",
+    }
+    rows = []
+    for row in value["jobs"]:
+        when = time.strftime("%d.%m. %H:%M", time.localtime(row["due"]))
+        progress = escape(json.dumps(row["progress"], ensure_ascii=False))
+        rows.append(f'<tr><th scope="row">{escape(row["name"])}</th>'
+                    f'<td>{labels[row["state"]]}</td><td>{when}</td>'
+                    f'<td>{row["attempts"]} / {row["interrupted"]}</td>'
+                    f'<td class="details">{progress}</td></tr>')
+    page = """<!doctype html><html lang="de"><meta charset="utf-8">
+<meta http-equiv="refresh" content="30"><meta name="viewport" content="width=device-width">
+<title>JoData Dauerbetrieb</title><style>
+body{font:16px system-ui,sans-serif;margin:2rem auto;padding:0 1rem;max-width:86rem}
+a{color:inherit}table{border-collapse:collapse;width:100%}
+th,td{border-bottom:1px solid #a4aeb7;padding:.42rem;text-align:left;vertical-align:top}
+.details{overflow-wrap:anywhere;font-size:.84rem}
+</style><h1>JoData Dauerbetrieb</h1>
+<nav><a href="zentrale.html">Datenzentrale</a> · <a href="Betriebszentrale_2026-11-27.html">Betriebszentrale</a>
+ · <a href="katalogsuche.html">Katalogsuche</a> · <a href="dubletten_dauerbetrieb.json">SHA-256-Kandidaten</a>
+ · <a href="MIGRATION_ROLLIEREND_2026-11-27.md">Migrationsplan</a> · <a href="backup_bereitschaft.html">Sicherungsnachweise</a></nav>
+<p>Lokaler Volltextindex über <code>python3 dauerbetrieb.py search &quot;Suchwort&quot;</code>.</p>
+<p>Priorisierte Aufgaben mit gespeichertem Fortschritt. Berichtstand """ + escape(value["updated"]) + """.</p>
+<table><thead><tr><th>Aufgabe</th><th>Zustand</th><th>Frühestens</th>
+<th>Versuche / Unterbrechungen</th><th>Letztes Ergebnis</th></tr></thead><tbody>"""
+    autopilot.atomic_private(reports / "dauerbetrieb.html", page + "".join(rows) + "</tbody></table></html>\n")
+
+
+def tick(db, dispatch, now=time.time, *, on_claim=None):
+    recover(db, int(now()))
+    job = claim(db, int(now()))
+    if not job:
+        return None
+    if on_claim:
+        on_claim(db)
+    progress = json.loads(job["progress"])
+    try:
+        state, progress = dispatch(job["name"], progress)
+        if state not in STATES:
+            raise ValueError("invalid job outcome")
+    except (OSError, ValueError, RuntimeError, sqlite3.Error, subprocess.SubprocessError) as error:
+        state = "RETRY"
+        progress["last_error"] = type(error).__name__
+    finish(db, job, state, progress, int(now()))
+    return job["name"], state
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("action", choices=("tick", "wake", "status", "search", "approve-copy", "approve-cleanup", "approve-batch", "approve-batch-recovery"))
+    parser.add_argument("argument", nargs="?")
+    parser.add_argument("--sha256")
+    args = parser.parse_args()
+    if args.action == "search":
+        if not args.argument or not 1 <= len(args.argument) <= 160:
+            parser.error("Suchbegriff mit 1–160 Zeichen erforderlich")
+        print(json.dumps(tasks.search(args.argument), ensure_ascii=False))
+        return
+    if args.action == "status":
+        print((REPORTS / "dauerbetrieb.json").read_text(), end="")
+        return
+    autopilot.private_reports()
+    if args.action in {"approve-copy", "approve-cleanup", "approve-batch", "approve-batch-recovery"}:
+        if not args.argument or not args.sha256:
+            parser.error("Ein Manifest und dessen SHA-256 sind erforderlich")
+        manifest = Path(args.argument)
+        if args.action == "approve-copy":
+            genehmigte_kopie.register(REPORTS, manifest, args.sha256)
+            job = "migration-ausfuehrung"
+        elif args.action in {"approve-batch","approve-batch-recovery"}:
+            with (REPORTS/"dauerbetrieb.lock").open("a") as lock:
+                fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+                register_batch = (dubletten_zyklen.register_recovery if args.action == "approve-batch-recovery" else dubletten_zyklen.register)
+                register_batch(REPORTS,manifest,args.sha256)
+            job = "dubletten-ausfuehrung"
+        else:
+            genehmigte_kopie.register(REPORTS, manifest, args.sha256,
+                                     validate=genehmigte_nvme_bereinigung.exact_plan,
+                                     target_path=genehmigte_nvme_bereinigung.approval_path)
+            job = "bereinigung-ausfuehrung"
+        with closing(connect()) as db:
+            register(db, tasks.SPECS, int(time.time()))
+            with db:
+                db.execute("UPDATE jobs SET due=? WHERE name=? AND state!='RUNNING'",
+                           (int(time.time()), job))
+        return
+    if args.action == "wake":
+        if args.argument in database_job_names():
+            # A targeted wake only, using the existing lock and media checks.
+            with (REPORTS/"dauerbetrieb.lock").open("a") as lock:
+                fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+                if workload_guard.reason() is not None or tasks.project_backup_jobs.media_ready() is not None:
+                    print(json.dumps({"result":"WAIT_RESOURCES","advanced":0}))
+                    return
+                with closing(connect()) as db:
+                    changed=wake_database(db,args.argument,int(time.time()))
+                print(json.dumps({"result":"TARGETED_DATABASE_WAKE","advanced":changed}))
+            return
+        if args.argument not in {"inventory", "backups", "nvme", "tools"}:
+            parser.error("Unbekannte Aufgabengruppe")
+        with closing(connect()) as db:
+            register(db, tasks.SPECS, int(time.time()))
+            wake(db, args.argument, int(time.time()))
+        return
+    with (REPORTS / "dauerbetrieb.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return
+        residual = workload_guard.reason()
+        if residual is not None:
+            # No queue mutation, no consumed attempt or cursor change.
+            # The existing timer will try again; unknown is conservative.
+            reason = residual if residual in (workload_guard.BUSY, workload_guard.UNKNOWN) else workload_guard.UNKNOWN
+            print(json.dumps({"coordination": reason}))
+            return
+        with closing(connect()) as db:
+            register(db, tasks.SPECS, int(time.time()))
+            outcome = tick(db, lambda name, progress: tasks.dispatch(name, progress, cache_lock=lock), on_claim=report)
+            if outcome or not (REPORTS / "dauerbetrieb.html").exists():
+                report(db)
+        if outcome:
+            print(json.dumps({"job": outcome[0], "state": outcome[1]}, ensure_ascii=False))
+
+
+if __name__ == "__main__":
+    main()
