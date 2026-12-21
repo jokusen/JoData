@@ -11,3 +11,6 @@ werkzeuge/
 config.local.*
 *.pem
 *.key
+
+# Machine-local policy and historical grant identities
+site-config.local.json

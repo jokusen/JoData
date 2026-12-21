@@ -23,6 +23,8 @@ Python 3.11 or newer; standard library only.
 - `jodata.file_proof`: read-only scoped file digests, mount identity checks and independent-device verification.
 - `jodata.approval_io`: private, exclusive grant and journal IO; registration requires explicit operator authority and the owner lock.
 
+- `jodata.site_config`: validates a private, owner-only site policy file. Concrete paths, device IDs and historical grant identities are never part of the repository. No defaults on missing configuration, no authorization issued by loading it.
+
 All test fixtures are synthetic. Hash equality is evidence of content identity, not permission to remove any copy. Deployment requires separate local checks of file identity, references, independent keepers, health and explicit authority.
 
 Machine-specific configuration, file catalogs, backups, logs, credentials and raw data remain outside this repository. No hardware access or live deletion occurs in CI.
