@@ -2,7 +2,7 @@
 
 Open-source modules for data inventory, duplicate discovery and storage organisation within the Jo-System.
 
-**Development status:** portable analysis core, not the complete installed JoData application. This repository does not yet contain a production scheduler, a deletion executor or machine-specific storage policies.
+**Development status:** portable analysis core, not the complete installed JoData application. This repository contains portable execution logic, not the production scheduler, local authorization adapter or machine-specific storage policies.
 
 ## Run the tests
 
@@ -16,6 +16,8 @@ Python 3.11 or newer; standard library only.
 - `jodata.recovery_plan`: validates a separately pinned recovery manifest against the original intent records supplied by a trusted local adapter. It does not grant authorization, execute deletion or change files.
 
 - `jodata.reference_checks`: bounded, read-only reference scans with explicit caller-provided roots, suffix policy, database path and budgets. Includes fresh proof and current-identity checks; a proof covers only the configured scope.
+
+- `jodata.execution`: journaled retirement through a trusted local adapter, including fresh content and reference checks, durable intent and result records, and explicit handling of interrupted attempts. It is not a standalone cleanup command. The adapter supplies the authenticated approval, independent media, health and scoped-directory proofs.
 
 All test fixtures are synthetic. Hash equality is evidence of content identity, not permission to remove any copy. Deployment requires separate local checks of file identity, references, independent keepers, health and explicit authority.
 
