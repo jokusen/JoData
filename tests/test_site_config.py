@@ -71,6 +71,7 @@ class SiteConfigTests(unittest.TestCase):
             indexed_roots={"/fixture/input":"source"},drive_root_id="synthetic-folder",seagate_approval="synthetic-policy",
             device_serials={"source":"synthetic-source","keeper":"synthetic-keeper"},
             health_files={"system":"attrlog.test.nvme.csv","usb":"attrlog.test-usb.nvme.csv","sata":"attrlog.test.ata.csv"},
+            passive_health_files={"source":"attrlog.source.ata.csv","keeper":"attrlog.keeper.ata.csv"},
             cycle7_frozen_pin="b"*64,large_reference_pin="c"*64)
         return c
     def test_worker_schema(self):
@@ -101,3 +102,7 @@ class SiteConfigTests(unittest.TestCase):
     def test_worker_invalid_manifest_pin(self):
         c=self.worker_fixture();c["worker"]["cycle7_frozen_pin"]="not-a-digest"
         with self.assertRaisesRegex(ValueError,"SITE_WORKER_PIN"):validate(c)
+
+    def test_worker_health_scope(self):
+        c=self.worker_fixture();del c["worker"]["passive_health_files"]["keeper"]
+        with self.assertRaisesRegex(ValueError,"SITE_WORKER_HEALTH_SCOPE"):validate(c)

@@ -45,7 +45,7 @@ WORKER_PATHS = {"home", "reports", "historical_manifests", "private_origin",
 WORKER_PATH_LISTS = {"reconstruct_targets", "music_roots", "du_roots", "du_detail"}
 WORKER_KEYS = WORKER_PATHS | WORKER_PATH_LISTS | {
     "compare_volumes", "indexed_roots", "drive_root_id", "seagate_approval", "cache_root",
-    "device_serials", "health_files", "cycle7_frozen_pin", "large_reference_pin"}
+    "device_serials", "health_files", "passive_health_files", "cycle7_frozen_pin", "large_reference_pin"}
 
 
 def validate_worker(config):
@@ -74,6 +74,12 @@ def validate_worker(config):
             not all(isinstance(v,str) and re.fullmatch(r"attrlog\.[A-Za-z0-9_.-]+\.(?:nvme|ata)\.csv",v)
                     and ".." not in v for v in health.values())):
         raise ValueError("SITE_WORKER_HEALTH")
+    passive=config["passive_health_files"]
+    if (not isinstance(passive,dict) or not passive or
+            not all(isinstance(k,str) and k and isinstance(v,str)
+                    and re.fullmatch(r"attrlog\.[A-Za-z0-9_.-]+\.(?:nvme|ata)\.csv",v)
+                    and ".." not in v for k,v in passive.items())):
+        raise ValueError("SITE_WORKER_PASSIVE_HEALTH")
     for k in ("cycle7_frozen_pin","large_reference_pin"):
         if not isinstance(config[k],str) or not re.fullmatch(r"[a-f0-9]{64}",config[k]):
             raise ValueError("SITE_WORKER_PIN")
@@ -122,6 +128,11 @@ def validate(config):
         raise ValueError("SITE_LEGACY")
     if schema=="jodata-site-v2":
         worker=config["worker"]
+        if set(worker["passive_health_files"])!=set(media):
+            raise ValueError("SITE_WORKER_HEALTH_SCOPE")
+        for role,key in (("NVMe_OS","system"),("SanDisk_RO","usb"),("WD1003","sata")):
+            if role in media and worker["passive_health_files"][role]!=worker["health_files"][key]:
+                raise ValueError("SITE_WORKER_HEALTH_BINDING")
         if set(worker["device_serials"])!=set(media)-{"NVMe_OS"}:
             raise ValueError("SITE_WORKER_SERIAL_SCOPE")
         if not all(role in media and any(Path(p).is_relative_to(Path(r)) for r in sources.get(role,[]))
