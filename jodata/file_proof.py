@@ -59,7 +59,7 @@ def open_checked(root, path, device, expected_size, expected_mtime):
             os.close(fd)
 
 def checked_digest(path, media_root, expected_size, deadline, expected_device,
-                   *, max_single_bytes):
+                   *, max_single_bytes, open_checked=open_checked):
     if not Path(path).is_absolute() or ".." in Path(path).parts or not within(path,media_root) or not no_link_dir(media_root):
         raise ValueError("OUTSIDE_ALLOWED_ROOT")
     if time.monotonic()>deadline:

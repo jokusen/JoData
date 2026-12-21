@@ -59,6 +59,11 @@ class FileProofTests(unittest.TestCase):
         digest,info=self.digest()
         self.assertEqual(digest,hashlib.sha256(b'fixture').hexdigest())
         self.assertEqual(info['inode'],self.p.stat().st_ino)
+    def test_existing_checked_opener_adapter(self):
+        opener=Mock(side_effect=f.open_checked)
+        digest,info=f.checked_digest(str(self.p),str(self.root),7,time.monotonic()+3,self.device,max_single_bytes=1024,open_checked=opener)
+        self.assertEqual(digest,hashlib.sha256(b'fixture').hexdigest())
+        opener.assert_called_once()
     def test_size_cap(self):
         with self.assertRaisesRegex(ValueError,'SIZE_EXCEEDED'):self.digest(limit=1)
     def test_wrong_device(self):
