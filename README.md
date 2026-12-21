@@ -15,6 +15,8 @@ Python 3.11 or newer; standard library only.
 - `jodata.duplicate_pages`: a bounded priority pass followed by a keyset sweep of exact hash groups in a SQLite catalog. Distinct inodes are counted; aliases alone are not duplicate groups. The SQL fragment is trusted caller code, not an external input. The cursor is planning state only.
 - `jodata.recovery_plan`: validates a separately pinned recovery manifest against the original intent records supplied by a trusted local adapter. It does not grant authorization, execute deletion or change files.
 
+- `jodata.reference_checks`: bounded, read-only reference scans with explicit caller-provided roots, suffix policy, database path and budgets. Includes fresh proof and current-identity checks; a proof covers only the configured scope.
+
 All test fixtures are synthetic. Hash equality is evidence of content identity, not permission to remove any copy. Deployment requires separate local checks of file identity, references, independent keepers, health and explicit authority.
 
 Machine-specific configuration, file catalogs, backups, logs, credentials and raw data remain outside this repository. No hardware access or live deletion occurs in CI.
