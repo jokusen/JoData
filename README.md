@@ -25,6 +25,8 @@ Python 3.11 or newer; standard library only.
 
 - `jodata.site_config`: validates a private, owner-only site policy file in the existing protected reports directory (`berichte/site-config.local.json`). Concrete paths, device IDs and historical grant identities are never part of the repository. No defaults on missing configuration, no authorization issued by loading it. Schema v2 also validates worker paths, registered device identities, passive health log names, catalog scopes and existing manifest bindings. The policy values themselves remain private.
 
+The synthetic worker policy in tests/worker_fixture.py provides all seven fixture roles below a temporary directory, including read-only role labels, passive health log names and synthetic manifest bindings. It is not a live configuration or a grant. Historical host reports and real OCR image checks remain separate local acceptance evidence.
+
 All test fixtures are synthetic. Hash equality is evidence of content identity, not permission to remove any copy. Deployment requires separate local checks of file identity, references, independent keepers, health and explicit authority.
 
 Machine-specific configuration, file catalogs, backups, logs, credentials and raw data remain outside this repository. No hardware access or live deletion occurs in CI.
