@@ -167,6 +167,30 @@ def work_metrics(job, state, progress):
     return {field: progress.get(field, 0) - baseline}
 
 
+CAPACITY_WAIT_REASON = "20-GiB-Zwischenspeicherbudget erreicht; keine automatische Loeschung"
+
+def capacity_wait_backoff(job, state, progress, delay):
+    """Repeated hard-capacity waits are not errors. Keep the queue available.
+
+    Only existing backup jobs with the exact store ceiling reason receive
+    longer polling intervals; no admission, proof or authorization changes.
+    """
+    progress = dict(progress)
+    progress.pop("capacity_wait_streak", None)
+    if (state != "WAIT_RESOURCES" or job["group_name"] != "backups"
+            or job["name"] == "projekt-transportcache"
+            or progress.get("reason") != CAPACITY_WAIT_REASON):
+        return delay, progress
+    prior = json.loads(job["progress"])
+    count = 1
+    if job["state"] == "WAIT_RESOURCES" and prior.get("reason") == CAPACITY_WAIT_REASON:
+        previous = prior.get("capacity_wait_streak", 1)
+        if type(previous) is not int or not 1 <= previous <= 3:
+            previous = 1
+        count = min(3, previous + 1)
+    progress["capacity_wait_streak"] = count
+    return (300, 900, 1800)[count-1], progress
+
 def finish(db, job, state, progress, now):
     if state not in STATES:
         raise ValueError("invalid job outcome")
@@ -176,6 +200,7 @@ def finish(db, job, state, progress, now):
         "WAIT_APPROVAL": 900, "WAIT_PROOF": 300, "WAIT_RESOURCES": 300,
         "RETRY": min(3600, 30 * 2 ** min(failures, 7)),
     }[state]
+    delay, progress = capacity_wait_backoff(job, state, progress, delay)
     if state=="WAIT_APPROVAL" and job["name"] in {"migration-ausfuehrung","bereinigung-ausfuehrung"}:
         delay = 3600
     if job["name"]=="datenzentrale" and state=="RETRY":
