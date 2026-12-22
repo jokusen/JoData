@@ -42,16 +42,25 @@ def inventory(rootset,deadline,*,skip_dirs,suffixes,max_files,max_file,small_fil
         device=root.stat().st_dev
         for parent,dirs,files in os.walk(root,followlinks=False,onerror=error):
             if time.monotonic()>=deadline:raise TimeoutError("INVENTORY_TIME")
-            dirs[:]=sorted(d for d in dirs if d not in skip_dirs and not (Path(parent)/d).is_symlink() and (Path(parent)/d).stat().st_dev==device)
+            # Same no-follow directory policy, sorted traversal and full
+            # lstat fingerprints; avoid constructing several Path objects
+            # per entry in this hot loop.
+            kept=[]
+            for d in dirs:
+                if d in skip_dirs:continue
+                child=os.path.join(parent,d)
+                if os.path.islink(child) or os.stat(child).st_dev!=device:continue
+                kept.append(d)
+            dirs[:]=sorted(kept)
             for name in sorted(files):
-                p=Path(parent)/name
-                if p.suffix.lower() not in suffixes:continue
+                if Path(name).suffix.lower() not in suffixes:continue
                 need(len(found)+skipped<max_files,"INVENTORY_COUNT")
-                s=p.lstat()
+                p=os.path.join(parent,name)
+                s=os.lstat(p)
                 if not stat.S_ISREG(s.st_mode) or s.st_dev!=device:skipped+=1;continue
                 need(s.st_size<=max_file,"REFERENCE_FILE_LIMIT")
                 if s.st_size>small_file:large+=1
-                found.append([str(p),fp(s)])
+                found.append([p,fp(s)])
     return dict(files=found,roots=[str(p) for p in rootset],large=large,skipped=skipped)
 
 

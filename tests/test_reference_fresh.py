@@ -135,3 +135,19 @@ class GateTests(unittest.TestCase):
             return result
         with patch.object(g,"inventory",side_effect=duplicated),self.assertRaisesRegex(ValueError,"DUPLICATE_ENTRY"):
             self.fresh()
+
+    def test_inventory_path_order_suffix_and_link_policy(self):
+        nested=self.h/"refs/nested";nested.mkdir()
+        (nested/"B.JSON").write_text("a")
+        (nested/"a.json").write_text("b")
+        (nested/".json").write_text("ignored")
+        (nested/"other.txt").write_text("ignored")
+        (self.h/"refs/.git").mkdir()
+        (self.h/"refs/.git/ignored.json").write_text("ignored")
+        (self.h/"refs/alias").symlink_to(nested,target_is_directory=True)
+        (nested/"link.json").symlink_to(self.p)
+        inv=g.inventory(self.h,time.monotonic()+10)
+        expected=[self.p,nested/"B.JSON",nested/"a.json"]
+        from jodata.reference_checks import fp
+        self.assertEqual(inv["files"],[[str(p),fp(p.lstat())] for p in expected])
+        self.assertEqual(inv["skipped"],1)
