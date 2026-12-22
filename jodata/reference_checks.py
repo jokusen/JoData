@@ -42,16 +42,25 @@ def inventory(rootset,deadline,*,skip_dirs,suffixes,max_files,max_file,small_fil
         device=root.stat().st_dev
         for parent,dirs,files in os.walk(root,followlinks=False,onerror=error):
             if time.monotonic()>=deadline:raise TimeoutError("INVENTORY_TIME")
-            dirs[:]=sorted(d for d in dirs if d not in skip_dirs and not (Path(parent)/d).is_symlink() and (Path(parent)/d).stat().st_dev==device)
+            # Same no-follow directory policy, sorted traversal and full
+            # lstat fingerprints; avoid constructing several Path objects
+            # per entry in this hot loop.
+            kept=[]
+            for d in dirs:
+                if d in skip_dirs:continue
+                child=os.path.join(parent,d)
+                if os.path.islink(child) or os.stat(child).st_dev!=device:continue
+                kept.append(d)
+            dirs[:]=sorted(kept)
             for name in sorted(files):
-                p=Path(parent)/name
-                if p.suffix.lower() not in suffixes:continue
+                if Path(name).suffix.lower() not in suffixes:continue
                 need(len(found)+skipped<max_files,"INVENTORY_COUNT")
-                s=p.lstat()
+                p=os.path.join(parent,name)
+                s=os.lstat(p)
                 if not stat.S_ISREG(s.st_mode) or s.st_dev!=device:skipped+=1;continue
                 need(s.st_size<=max_file,"REFERENCE_FILE_LIMIT")
                 if s.st_size>small_file:large+=1
-                found.append([str(p),fp(s)])
+                found.append([p,fp(s)])
     return dict(files=found,roots=[str(p) for p in rootset],large=large,skipped=skipped)
 
 
@@ -174,12 +183,15 @@ def fresh(entries,deadline,*,inventory,match_file,mixxx,db_identity,max_files,ma
     need(bool(entries),"EMPTY_CANDIDATES")
     patterns=match_patterns(entries)
     proofs={};used=0;attempts=0
-    for _ in range(3):
-        inv=inventory(deadline)
+    inv=inventory(deadline)
+    for round_index in range(3):
         need(not inv["skipped"],"REFERENCE_UNSUPPORTED_ENTRY")
         rows=inv["files"];size=sum(row[1][2] for row in rows)
         if size>max_bytes:raise TimeoutError("REFERENCE_BYTE_BUDGET")
-        keys={digest(row):row for row in rows}
+        # Ephemeral keys contain the same complete path and fingerprint as the
+        # previous serialized digest; no persistent checkpoint is consulted.
+        keys={(row[0],tuple(row[1])):row for row in rows}
+        need(len(keys)==len(rows),"REFERENCE_DUPLICATE_ENTRY")
         proofs={key:hit for key,hit in proofs.items() if key in keys}
         for key,row in keys.items():
             if key in proofs:continue
@@ -189,14 +201,23 @@ def fresh(entries,deadline,*,inventory,match_file,mixxx,db_identity,max_files,ma
             try:proofs[key]=match_file(row,patterns,deadline)
             except (FileNotFoundError,ValueError) as exc:
                 if not isinstance(exc,FileNotFoundError) and str(exc)!="REFERENCE_CHANGED":raise
-        if len(proofs)!=len(rows):continue
+        if len(proofs)!=len(rows):
+            if round_index<2:inv=inventory(deadline)
+            continue
         before_db=db_identity()
         try:extra,locations=mixxx(patterns,deadline)
         except ValueError as exc:
             if str(exc)!="MIXXX_CHANGED":raise
+            if round_index<2:inv=inventory(deadline)
             continue
         after=inventory(deadline)
-        if after!=inv or db_identity()!=before_db:continue
+        if after!=inv or db_identity()!=before_db:
+            # The final full inventory is already the next reconciliation
+            # input. Changed/new files still require a fresh content read;
+            # removed files lose their proof. A later full inventory and
+            # database identity comparison remain mandatory before success.
+            inv=after
+            continue
         if time.monotonic()>=deadline:raise TimeoutError("REFERENCE_TIME")
         hits=set(extra)
         for h in proofs.values():hits.update(h)
