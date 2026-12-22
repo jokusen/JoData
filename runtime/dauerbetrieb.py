@@ -2,27 +2,105 @@
 """Durable, bounded scheduler for the JoData user services."""
 
 import argparse
-from contextlib import closing
+from contextlib import closing, contextmanager
 import fcntl
 from html import escape
 import json
 import os
 from pathlib import Path
 import sqlite3
+import stat
 import subprocess
 import sys
 import time
 
-import autopilot
-import daueraufgaben as tasks
-import jodata_workload_guard as workload_guard
-import genehmigte_kopie
-import genehmigte_dublettencharge
-import dubletten_zyklen
-import genehmigte_nvme_bereinigung
-
-REPORTS = autopilot.REPORTS
+# The CLI must check maintenance and hold the existing owner lock before
+# importing any producer. Library imports remain supported for offline tests.
+REPORTS = Path(__file__).resolve().parent / "berichte"
 QUEUE = REPORTS / "aufgaben.sqlite3"
+MAINTENANCE_DIR = Path("/etc/jodata-v7-maintenance")
+
+
+def load_runtime():
+    global autopilot, tasks, workload_guard, genehmigte_kopie
+    global genehmigte_dublettencharge, dubletten_zyklen, genehmigte_nvme_bereinigung
+    import autopilot
+    import daueraufgaben as tasks
+    import jodata_workload_guard as workload_guard
+    import genehmigte_kopie
+    import genehmigte_dublettencharge
+    import dubletten_zyklen
+    import genehmigte_nvme_bereinigung
+    if autopilot.REPORTS != REPORTS:
+        raise RuntimeError("REPORTS_BINDING")
+
+
+def maintenance_reason():
+    """Root-owned persistent marker; ambiguous state refuses entry.
+
+    Root maintenance must acquire the same owner lock before setting or
+    clearing the marker. Never modify marker or root configuration here.
+    """
+    try:
+        for p in reversed(MAINTENANCE_DIR.parents):
+            st = p.lstat()
+            if not stat.S_ISDIR(st.st_mode) or st.st_uid != 0 or st.st_mode & 0o022:
+                return "MAINTENANCE_STATE_UNKNOWN"
+        try:
+            st = MAINTENANCE_DIR.lstat()
+        except FileNotFoundError:
+            return None
+        if not stat.S_ISDIR(st.st_mode) or st.st_uid != 0 or st.st_mode & 0o022:
+            return "MAINTENANCE_STATE_UNKNOWN"
+        try:
+            (MAINTENANCE_DIR / "blocked").lstat()
+        except FileNotFoundError:
+            return None
+        # Any existing object, including a dangling symlink, blocks.
+        return "MAINTENANCE_BLOCKED"
+    except OSError:
+        return "MAINTENANCE_STATE_UNKNOWN"
+
+
+def check_lock_identity(lock):
+    a = os.fstat(lock.fileno())
+    b = (REPORTS / "dauerbetrieb.lock").lstat()
+    if (not stat.S_ISREG(a.st_mode) or a.st_uid != os.getuid()
+            or stat.S_IMODE(a.st_mode) != 0o600 or a.st_nlink != 1
+            or (a.st_dev, a.st_ino, a.st_mode, a.st_uid, a.st_nlink)
+            != (b.st_dev, b.st_ino, b.st_mode, b.st_uid, b.st_nlink)):
+        raise OSError("OWNER_LOCK_IDENTITY")
+
+
+@contextmanager
+def owner_lock():
+    # Normal bootstrap remains possible, but never silently replace a lost
+    # established queue lock. No truncation or following a symlink.
+    REPORTS.mkdir(mode=0o700, exist_ok=True)
+    st = REPORTS.lstat()
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o077:
+        raise OSError("REPORTS_IDENTITY")
+    path = REPORTS / "dauerbetrieb.lock"
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+    try:
+        fd = os.open(path, flags)
+    except FileNotFoundError:
+        if os.path.lexists(REPORTS / "aufgaben.sqlite3"):
+            raise OSError("OWNER_LOCK_MISSING")
+        try:
+            fd = os.open(path, flags | os.O_CREAT | os.O_EXCL, 0o600)
+        except FileExistsError:
+            fd = os.open(path, flags)
+    with os.fdopen(fd, "rb") as lock:
+        check_lock_identity(lock)
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        check_lock_identity(lock)
+        yield lock
+
+
+if __name__ != "__main__":
+    load_runtime()
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS jobs (
     name TEXT PRIMARY KEY, group_name TEXT NOT NULL, priority INTEGER NOT NULL,
@@ -295,27 +373,55 @@ def main():
     parser.add_argument("argument", nargs="?")
     parser.add_argument("--sha256")
     args = parser.parse_args()
+    if args.action == "search" and (not args.argument or not 1 <= len(args.argument) <= 160):
+        parser.error("Suchbegriff mit 1–160 Zeichen erforderlich")
+    if args.action.startswith("approve-") and (not args.argument or not args.sha256):
+        parser.error("Ein Manifest und dessen SHA-256 sind erforderlich")
+    return guarded_entry(args, parser)
+
+
+def blocked(reason, action):
+    print(json.dumps({"coordination": reason, "advanced": 0}))
+    return 0 if reason == "OWNER_LOCK_BUSY" and action in {"tick", "wake"} else 75
+
+
+def guarded_entry(args, parser):
+    reason = maintenance_reason()
+    if reason is not None:
+        return blocked(reason, args.action)
+    # Scope the exception handler to lock acquisition, not producer errors.
+    from contextlib import ExitStack
+    with ExitStack() as stack:
+        try:
+            lock = stack.enter_context(owner_lock())
+        except BlockingIOError:
+            return blocked("OWNER_LOCK_BUSY", args.action)
+        except OSError:
+            return blocked("MAINTENANCE_LOCK_UNKNOWN", args.action)
+        reason = maintenance_reason()
+        if reason is not None:
+            return blocked(reason, args.action)
+        load_runtime()
+        return run_locked(args, parser, lock)
+
+
+def run_locked(args, parser, lock):
+    """All CLI paths (including reads) serialized with the maintenance lock."""
     if args.action == "search":
-        if not args.argument or not 1 <= len(args.argument) <= 160:
-            parser.error("Suchbegriff mit 1–160 Zeichen erforderlich")
         print(json.dumps(tasks.search(args.argument), ensure_ascii=False))
-        return
+        return 0
     if args.action == "status":
         print((REPORTS / "dauerbetrieb.json").read_text(), end="")
-        return
+        return 0
     autopilot.private_reports()
-    if args.action in {"approve-copy", "approve-cleanup", "approve-batch", "approve-batch-recovery"}:
-        if not args.argument or not args.sha256:
-            parser.error("Ein Manifest und dessen SHA-256 sind erforderlich")
+    if args.action.startswith("approve-"):
         manifest = Path(args.argument)
         if args.action == "approve-copy":
             genehmigte_kopie.register(REPORTS, manifest, args.sha256)
             job = "migration-ausfuehrung"
         elif args.action in {"approve-batch","approve-batch-recovery"}:
-            with (REPORTS/"dauerbetrieb.lock").open("a") as lock:
-                fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
-                register_batch = (dubletten_zyklen.register_recovery if args.action == "approve-batch-recovery" else dubletten_zyklen.register)
-                register_batch(REPORTS,manifest,args.sha256)
+            register_batch = (dubletten_zyklen.register_recovery if args.action == "approve-batch-recovery" else dubletten_zyklen.register)
+            register_batch(REPORTS,manifest,args.sha256)
             job = "dubletten-ausfuehrung"
         else:
             genehmigte_kopie.register(REPORTS, manifest, args.sha256,
@@ -327,45 +433,36 @@ def main():
             with db:
                 db.execute("UPDATE jobs SET due=? WHERE name=? AND state!='RUNNING'",
                            (int(time.time()), job))
-        return
+        return 0
     if args.action == "wake":
         if args.argument in database_job_names():
-            # A targeted wake only, using the existing lock and media checks.
-            with (REPORTS/"dauerbetrieb.lock").open("a") as lock:
-                fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
-                if workload_guard.reason() is not None or tasks.project_backup_jobs.media_ready() is not None:
-                    print(json.dumps({"result":"WAIT_RESOURCES","advanced":0}))
-                    return
-                with closing(connect()) as db:
-                    changed=wake_database(db,args.argument,int(time.time()))
-                print(json.dumps({"result":"TARGETED_DATABASE_WAKE","advanced":changed}))
-            return
+            if workload_guard.reason() is not None or tasks.project_backup_jobs.media_ready() is not None:
+                print(json.dumps({"result":"WAIT_RESOURCES","advanced":0}))
+                return 0
+            with closing(connect()) as db:
+                changed=wake_database(db,args.argument,int(time.time()))
+            print(json.dumps({"result":"TARGETED_DATABASE_WAKE","advanced":changed}))
+            return 0
         if args.argument not in {"inventory", "backups", "nvme", "tools"}:
             parser.error("Unbekannte Aufgabengruppe")
         with closing(connect()) as db:
             register(db, tasks.SPECS, int(time.time()))
             wake(db, args.argument, int(time.time()))
-        return
-    with (REPORTS / "dauerbetrieb.lock").open("a") as lock:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            return
-        residual = workload_guard.reason()
-        if residual is not None:
-            # No queue mutation, no consumed attempt or cursor change.
-            # The existing timer will try again; unknown is conservative.
-            reason = residual if residual in (workload_guard.BUSY, workload_guard.UNKNOWN) else workload_guard.UNKNOWN
-            print(json.dumps({"coordination": reason}))
-            return
-        with closing(connect()) as db:
-            register(db, tasks.SPECS, int(time.time()))
-            outcome = tick(db, lambda name, progress: tasks.dispatch(name, progress, cache_lock=lock), on_claim=report)
-            if outcome or not (REPORTS / "dauerbetrieb.html").exists():
-                report(db)
-        if outcome:
-            print(json.dumps({"job": outcome[0], "state": outcome[1]}, ensure_ascii=False))
+        return 0
+    residual = workload_guard.reason()
+    if residual is not None:
+        reason = residual if residual in (workload_guard.BUSY, workload_guard.UNKNOWN) else workload_guard.UNKNOWN
+        print(json.dumps({"coordination": reason}))
+        return 0
+    with closing(connect()) as db:
+        register(db, tasks.SPECS, int(time.time()))
+        outcome = tick(db, lambda name, progress: tasks.dispatch(name, progress, cache_lock=lock), on_claim=report)
+        if outcome or not (REPORTS / "dauerbetrieb.html").exists():
+            report(db)
+    if outcome:
+        print(json.dumps({"job": outcome[0], "state": outcome[1]}, ensure_ascii=False))
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
