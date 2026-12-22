@@ -1,5 +1,5 @@
 """Portable scheduler and proof-boundary checks; no device access."""
-import json, tempfile, unittest
+import json, tempfile, unittest, subprocess
 from pathlib import Path
 from unittest.mock import patch, Mock
 import media_review as m
@@ -105,7 +105,7 @@ class MediaReviewTests(unittest.TestCase):
                 self.assertEqual(v["results"][0]["fingerprints"],proof["fingerprints"])
                 verify.assert_not_called()
                 s,w=m.step("photo",v,reports=p,mounted=None,host_health=None,load_reason=lambda:None,workload_reason=lambda:None,lock=None,catalog_path=None)
-                self.assertEqual(w,v);verify.assert_not_called()
+                self.assertEqual((s,w["verified"],w["stale"]),("DONE",1,0));verify.assert_not_called()
 
     def test_audio_pair_path_and_size_limits(self):
         def row(role,name,size):
@@ -118,3 +118,68 @@ class MediaReviewTests(unittest.TestCase):
             data["audio"][0][0]["bytes"]=m.AUDIO_BYTES
             f.write_text(json.dumps(data))
             with self.assertRaisesRegex(ValueError,"PAIR_BUDGET"):m.load(p)
+
+    def test_ffmpeg_timeout_retries_then_blocks_and_advances(self):
+        rows=[[{"bytes":100},{"bytes":200}]]*2
+        fail=Mock(side_effect=subprocess.TimeoutExpired("fixture",1))
+        state,p=self.step(rows,kind="audio",check=fail)
+        self.assertEqual((state,p["cursor"],p["timeout_retries"]),("WAIT_RESOURCES",0,1))
+        state,p=self.step(rows,p,kind="audio",check=fail)
+        self.assertEqual((state,p["cursor"],p["timeout_retries"]),("WAIT_RESOURCES",0,2))
+        state,p=self.step(rows,p,kind="audio",check=fail)
+        self.assertEqual((state,p["cursor"],p["blocked"]),("CONTINUE",1,1))
+        self.assertNotIn("timeout_retries",p)
+        self.assertEqual(p["results"][0]["reason"],"REPEATED_READ_TIMEOUT")
+        state,p=self.step(rows,p,kind="audio",check=lambda e,d:{"status":"COMPARED"})
+        self.assertEqual((state,p["compared"]),("DONE",1))
+    def test_resource_change_does_not_consume_retry(self):
+        state,p=self.step(self.photos(),check=Mock(side_effect=TimeoutError("RESOURCES_CHANGED")))
+        self.assertEqual((state,p["cursor"]),("WAIT_RESOURCES",0))
+        self.assertNotIn("timeout_retries",p)
+    def test_recheck_bounded_and_stale_evidence_retained(self):
+        rows=self.photos(14)
+        _,p=self.step(rows);_,p=self.step(rows,p)
+        current=Mock(side_effect=lambda e,r:e["source"]!="1")
+        state,p=m.recheck_completed("photo",rows,p,pin="a"*64,ready=lambda e:None,current=current,clock=lambda:0)
+        self.assertEqual((state,p["recheck_cursor"],p["stale"],p["verified"],current.call_count),("CONTINUE",12,1,13,12))
+        self.assertEqual(p["results"][1]["status"],"STALE")
+        state,p=m.recheck_completed("photo",rows,p,pin="a"*64,ready=lambda e:None,current=current,clock=lambda:0)
+        self.assertEqual((state,p["recheck_cursor"],p["stale"],current.call_count),("DONE",0,1,14))
+        self.assertFalse(p["authorizes_deletion"])
+    def test_recheck_wait_does_not_consume(self):
+        rows=self.photos(1);_,p=self.step(rows)
+        current=Mock()
+        state,p=m.recheck_completed("photo",rows,p,pin="a"*64,ready=lambda e:"IO_PRESSURE",current=current,clock=lambda:0)
+        self.assertEqual((state,p["recheck_cursor"]),("WAIT_RESOURCES",0));current.assert_not_called()
+    def test_recheck_wrong_input_refused(self):
+        rows=self.photos(1);_,p=self.step(rows)
+        with self.assertRaisesRegex(ValueError,"RECHECK_BINDING"):
+            m.recheck_completed("photo",rows,p,pin="b"*64,ready=lambda e:None,current=Mock())
+    def test_recheck_audio_only_one_and_preserves_identity_evidence(self):
+        rows=[[{"bytes":100},{"bytes":200}]]*2
+        _,p=self.step(rows,kind="audio",check=lambda e,d:{"status":"COMPARED","prefix_similarity":.99})
+        _,p=self.step(rows,p,kind="audio",check=lambda e,d:{"status":"COMPARED","prefix_similarity":.99})
+        state,p=m.recheck_completed("audio",rows,p,pin="a"*64,ready=lambda e:None,current=lambda e,r:False,clock=lambda:0)
+        self.assertEqual((state,p["compared"],p["stale"]),("CONTINUE",1,1))
+        self.assertEqual(p["results"][0]["prefix_similarity"],.99)
+
+    def test_audio_metadata_recheck_actual_step(self):
+        with tempfile.TemporaryDirectory() as td:
+            p=Path(td)
+            files=[p/"a.flac",p/"a.mp3"]
+            for f in files:f.write_bytes(b"fixture")
+            entries=[{"role":"NVMe_OS","path":str(f),"bytes":f.stat().st_size} for f in files]
+            proof={"status":"COMPARED","files":[{"identity":list(m.file_proof.inode_fields(f.stat()))} for f in files],"prefix_similarity":.99}
+            progress={"input_sha256":"a"*64,"cursor":1,"results":[proof]}
+            data={"photos":[],"photo_seed":[],"audio":[entries]}
+            device=p.stat().st_dev
+            with patch.object(m.health,"held_lock",return_value=True),patch.object(m.health,"io_reason",return_value=None),patch.object(m.health,"health_ok",return_value=True),patch.object(m.cycles,"context",return_value=(p,set(),0,1)),patch.object(m,"load",return_value=("a"*64,data)),patch.object(m,"audio_read") as read:
+                def run(v):
+                    return m.step("audio",v,reports=p,mounted=lambda r:(p,"fixture",device),host_health=None,load_reason=lambda:None,workload_reason=lambda:None,lock=None,catalog_path=None)
+                state,v=run(progress)
+                self.assertEqual((state,v["compared"],v["stale"]),("DONE",1,0))
+                files[0].write_bytes(b"modified")
+                state,v=run(v)
+                self.assertEqual((state,v["compared"],v["stale"]),("DONE",0,1))
+                self.assertEqual(v["results"][0]["prefix_similarity"],.99)
+                read.assert_not_called()

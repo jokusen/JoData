@@ -1,6 +1,6 @@
 """Bounded review in the existing scheduler. Evidence only, never execution authority."""
 from contextlib import closing
-import hashlib,json,os,sqlite3,struct,subprocess,time
+import hashlib,json,os,sqlite3,stat,struct,subprocess,time
 from pathlib import Path
 import genehmigte_dublettencharge as batch
 import duplicate_review_cycle7 as health
@@ -91,30 +91,73 @@ def advance(kind,entries,progress,*,pin,ready,check,clock=time.monotonic):
     need(kind in ("photo","audio"),"KIND")
     need(progress.get("input_sha256",pin)==pin,"INPUT_CHANGED")
     i=progress.get("cursor",0);results=list(progress.get("results",[]))
-    need(type(i) is int and 0<=i<=len(entries) and len(results)==i and all(type(x) is dict and x.get("status") in ({"VERIFIED","BLOCKED"} if kind=="photo" else {"COMPARED","BLOCKED"}) for x in results),"CURSOR")
+    need(type(i) is int and 0<=i<=len(entries) and len(results)==i and all(type(x) is dict and x.get("status") in ({"VERIFIED","BLOCKED","STALE"} if kind=="photo" else {"COMPARED","BLOCKED","STALE"}) for x in results),"CURSOR")
     need(i==0 or progress.get("input_sha256")==pin,"CURSOR_PIN")
     end=clock()+35;used=0;attempts=0
+    retry=progress.get("timeout_retries",0)
+    need(type(retry) is int and 0<=retry<3,"RETRY_COUNT")
+    need(not retry or i<len(entries),"RETRY_CURSOR")
     base={"input_sha256":pin,"total":len(entries),"data_action":"NONE","authorizes_deletion":False,"quality_proven":False,"reference_proof":False}
     def result(state,reason=None):
-        out={**base,"cursor":i,"results":results,"verified":sum(x.get("status")=="VERIFIED" for x in results),"compared":sum(x.get("status")=="COMPARED" for x in results),"blocked":sum(x.get("status")=="BLOCKED" for x in results)}
+        out={**base,"cursor":i,"results":results,"verified":sum(x.get("status")=="VERIFIED" for x in results),"compared":sum(x.get("status")=="COMPARED" for x in results),"blocked":sum(x.get("status") in {"BLOCKED","STALE"} for x in results)}
+        out["evidence_status"]="HISTORICAL_REVIEW_ONLY"
+        if retry:out["timeout_retries"]=retry
         if reason:out["reason"]=reason
         return state,out
     while i<len(entries) and attempts<(PHOTO_COUNT if kind=="photo" else 1):
         if clock()>end-5:return result("CONTINUE","SLICE_TIME")
         e=entries[i];cost=3*e["bytes"] if kind=="photo" else 2*sum(x["bytes"] for x in e)
         if cost>PHOTO_BYTES:
-            results.append({"status":"BLOCKED","reason":"FILE_BUDGET"});i+=1;attempts+=1;continue
+            results.append({"status":"BLOCKED","reason":"FILE_BUDGET"});i+=1;attempts+=1;retry=0;continue
         if used+cost>PHOTO_BYTES:return result("CONTINUE","SLICE_BYTES")
         why=ready(e)
         if why:return result("WAIT_RESOURCES",why)
         if clock()>end-5:return result("CONTINUE","SLICE_TIME")
         try:
             row=check(e,end)
-        except TimeoutError:return result("WAIT_RESOURCES","READ_TIMEOUT")
+        except (TimeoutError,subprocess.TimeoutExpired) as exc:
+            if isinstance(exc,TimeoutError) and str(exc)=="RESOURCES_CHANGED":
+                return result("WAIT_RESOURCES","RESOURCES_CHANGED")
+            retry+=1
+            if retry<3:return result("WAIT_RESOURCES","READ_TIMEOUT")
+            row={"status":"BLOCKED","reason":"REPEATED_READ_TIMEOUT"}
+
         except (OSError,ValueError,sqlite3.Error,subprocess.SubprocessError) as exc:
             row={"status":"BLOCKED","reason":type(exc).__name__}
-        results.append(row);i+=1;attempts+=1;used+=cost
+        results.append(row);i+=1;attempts+=1;used+=cost;retry=0
     return result("DONE" if i==len(entries) else "CONTINUE")
+
+def recheck_completed(kind,entries,progress,*,pin,ready,current,clock=time.monotonic):
+    """Bounded metadata-only review. Historical evidence is not a deletion proof."""
+    need(progress.get("input_sha256")==pin and progress.get("cursor")==len(entries),"RECHECK_BINDING")
+    rows=list(progress.get("results",[]))
+    valid={"VERIFIED","BLOCKED","STALE"} if kind=="photo" else {"COMPARED","BLOCKED","STALE"}
+    need(len(rows)==len(entries) and all(type(x) is dict and x.get("status") in valid for x in rows),"RECHECK_ROWS")
+    i=progress.get("recheck_cursor",0)
+    need(type(i) is int and 0<=i<=len(rows),"RECHECK_CURSOR")
+    deadline=clock()+35;limit=PHOTO_COUNT if kind=="photo" else 1;steps=0
+    def outcome(state,reason=None):
+        out={**progress,"results":rows,"recheck_cursor":0 if state=="DONE" else i,
+             "verified":sum(r["status"]=="VERIFIED" for r in rows),
+             "compared":sum(r["status"]=="COMPARED" for r in rows),
+             "blocked":sum(r["status"] in {"BLOCKED","STALE"} for r in rows),
+             "stale":sum(r["status"]=="STALE" for r in rows),
+             "evidence_status":"HISTORICAL_REVIEW_ONLY","data_action":"NONE",
+             "authorizes_deletion":False,"quality_proven":False,"reference_proof":False}
+        out.pop("reason",None)
+        if reason:out["reason"]=reason
+        return state,out
+    while i<len(rows) and steps<limit:
+        if clock()>deadline-5:return outcome("CONTINUE","RECHECK_TIME")
+        row=rows[i]
+        if row["status"] in {"VERIFIED","COMPARED"}:
+            why=ready(entries[i])
+            if why:return outcome("WAIT_RESOURCES",why)
+            if clock()>deadline-5:return outcome("CONTINUE","RECHECK_TIME")
+            if not current(entries[i],row):
+                rows[i]={**row,"status":"STALE","reason":"IDENTITY_OR_SCOPE_CHANGED"}
+        i+=1;steps+=1
+    return outcome("DONE" if i==len(rows) else "CONTINUE")
 
 def step(kind,progress,*,reports,mounted,host_health,load_reason,workload_reason,lock,catalog_path):
     if not health.held_lock(lock,reports):return "WAIT_RESOURCES",{**progress,"reason":"OWNER_LOCK_REQUIRED"}
@@ -145,4 +188,24 @@ def step(kind,progress,*,reports,mounted,host_health,load_reason,workload_reason
             if ready(e):raise TimeoutError("RESOURCES_CHANGED")
             b,bf=audio_read(e[1],db,mounted,end)
         return {"status":"COMPARED","prefix_similarity":score(af,bf),"files":[a,b],"prefix_seconds":45,"recording_identity_proven":False}
-    return advance(kind,data["photos" if kind=="photo" else "audio"],progress,pin=pin,ready=ready,check=check)
+    entries=data["photos" if kind=="photo" else "audio"]
+    def current(e,row):
+        if kind=="photo":
+            if e["source"] in protected or set(e["copy_paths"].values())&protected:return False
+            return health.proof_current({**e,"fingerprints":row.get("fingerprints",{})},mounted)
+        try:
+            files=row["files"]
+            if len(files)!=2:return False
+            for item,proof in zip(e,files):
+                if item["path"] in protected:return False
+                medium=mounted(item["role"])
+                path=Path(item["path"])
+                if medium is None or not batch.bv.no_link_dir(path.parent):return False
+                st=path.lstat()
+                if not stat.S_ISREG(st.st_mode) or st.st_dev!=medium[2] or st.st_size!=item["bytes"] or list(file_proof.inode_fields(st))!=proof["identity"]:return False
+                if mounted(item["role"])!=medium:return False
+            return True
+        except (OSError,ValueError,TypeError,KeyError,IndexError):return False
+    if progress.get("cursor")==len(entries) and progress.get("input_sha256")==pin:
+        return recheck_completed(kind,entries,progress,pin=pin,ready=ready,current=current)
+    return advance(kind,entries,progress,pin=pin,ready=ready,check=check)
