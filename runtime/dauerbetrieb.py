@@ -199,6 +199,10 @@ def snapshot(db):
     for row in db.execute("SELECT * FROM jobs ORDER BY priority,name"):
         value = dict(row)
         value["progress"] = json.loads(value["progress"])
+        if value["name"] in {"medien-foto-pruefung","medien-audio-pruefung"}:
+            # Full private evidence remains in the existing queue DB. Only
+            # aggregate progress is displayed in the status reports.
+            value["progress"].pop("results",None)
         rows.append(value)
     day = time.strftime("%Y-%m-%d")
     metrics = dict(db.execute("SELECT metric,value FROM daily_work WHERE day=?", (day,)))
