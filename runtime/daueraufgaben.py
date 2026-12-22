@@ -56,6 +56,8 @@ SPECS = {
     "nvme-reserve": ("nvme", 0, 300, 0),
     "rettung-katalogabgleich": ("analyse", 2, 86400, 20),
     "dubletten-planung": ("analyse", 4, 3600, 140),
+    "medien-foto-pruefung": ("analyse", 5, 86400, 180),
+    "medien-audio-pruefung": ("analyse", 5, 86400, 240),
     "dubletten-pruefung": ("analyse", 2, 3600, 0),
     "dubletten-ausfuehrung": ("none", 3, 300, 0),
     "migration-ausfuehrung": ("none", 3, 900, 0),
@@ -726,6 +728,13 @@ def background_load_reason():
 
 
 def dispatch(name, progress, *, cache_lock=None):
+    if name in {"medien-foto-pruefung", "medien-audio-pruefung"}:
+        import media_review as media
+        import jodata_workload_guard as guard
+        return media.step("photo" if name=="medien-foto-pruefung" else "audio",progress,
+                          reports=autopilot.REPORTS,mounted=mounted,host_health=passive_host_health,
+                          load_reason=background_load_reason,workload_reason=guard.reason,
+                          lock=cache_lock,catalog_path=autopilot.DATABASE)
     if name == "projekt-transportcache":
         import project_backup_pack_cache as cache
         return cache.tick(project_backup_jobs, progress, cache_lock)
