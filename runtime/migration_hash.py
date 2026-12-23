@@ -1,0 +1,184 @@
+"""Bounded read-only migration coverage, using the existing catalog and worker.
+
+A chunk manifest is a different proof format from whole-file SHA-256. Never
+write a manifest digest into space_hash_evidence.full_sha256. Neither proof
+type grants deletion, migration or restoration authority.
+"""
+import hashlib
+import json
+import os
+import re
+import time
+from pathlib import Path
+from jodata_core import file_proof as proof
+import space_optimizer as space
+
+BLOCK=16*1024**2
+SLICE=128*1024**2
+MAX_FILE=256*1024**3
+MAX_ROWS=32
+LARGE_PRIORITY=2*1024**3
+SCHEME="sha256-blocks-v1"
+HEX=re.compile(r"[0-9a-f]{64}")
+FIELDS=("dev","inode","size","mtime","ctime","allocated","links")
+
+def need(ok,message):
+    if not ok:raise ValueError(message)
+
+def canonical(value):
+    return json.dumps(value,sort_keys=True,separators=(",",":"),allow_nan=False)
+
+def setup(db):
+    space.setup(db)
+    db.execute("""CREATE TABLE IF NOT EXISTS migration_block_evidence(
+        path TEXT PRIMARY KEY, binding TEXT NOT NULL, blocks TEXT NOT NULL,
+        manifest_sha256 TEXT, checkpoint_sha256 TEXT NOT NULL, checked_utc TEXT NOT NULL)""")
+    db.commit()
+
+def file_identity(st):
+    return (st.st_dev,st.st_ino,st.st_size,st.st_mtime_ns,st.st_ctime_ns,st.st_blocks*512,st.st_nlink)
+
+def open_file(info):
+    fd,st=proof.open_checked(info["root"],info["path"],info["dev"],info["size"],info["mtime"])
+    if file_identity(st)!=tuple(info[k] for k in FIELDS):
+        os.close(fd);raise ValueError("FILE_CHANGED")
+    return fd
+
+def read_block(info,index,deadline,*,clock=time.monotonic):
+    size=info["size"]
+    offset=index*BLOCK
+    need(type(index) is int and index>=0 and 0<=offset<size<=MAX_FILE,"BLOCK_RANGE")
+    length=min(BLOCK,size-offset)
+    fd=open_file(info)
+    try:
+        os.lseek(fd,offset,os.SEEK_SET)
+        h=hashlib.sha256();left=length
+        while left:
+            if clock()>=deadline:raise TimeoutError("SLICE_TIME")
+            raw=os.read(fd,min(left,256*1024))
+            need(bool(raw),"SHORT_READ")
+            h.update(raw);left-=len(raw)
+        if offset+length==size:need(not os.read(fd,1),"SIZE_CHANGED")
+        need(file_identity(os.fstat(fd))==tuple(info[k] for k in FIELDS),"FILE_CHANGED")
+        need(file_identity(os.lstat(info["path"]))==tuple(info[k] for k in FIELDS),"PATH_CHANGED")
+        return h.hexdigest()
+    finally:os.close(fd)
+
+def binding(info,epoch,uuid):
+    return dict(scheme=SCHEME,block_bytes=BLOCK,root=info["root"],path=info["path"],
+                epoch=epoch,uuid=uuid,identity=[info[k] for k in FIELDS])
+
+def count(size):return (size+BLOCK-1)//BLOCK
+
+def manifest(size,blocks):
+    need(type(size) is int and BLOCK<size<=MAX_FILE,"MANIFEST_SIZE")
+    need(type(blocks) is list and len(blocks)==count(size) and all(type(h) is str and HEX.fullmatch(h) for h in blocks),"MANIFEST_BLOCKS")
+    return hashlib.sha256(canonical(dict(scheme=SCHEME,block_bytes=BLOCK,size=size,blocks=blocks)).encode()).hexdigest()
+
+def checkpoint_digest(bound,blocks):
+    return hashlib.sha256(canonical(dict(binding=bound,blocks=blocks)).encode()).hexdigest()
+
+def load(db,info,bound):
+    row=db.execute("SELECT binding,blocks,manifest_sha256,checkpoint_sha256 FROM migration_block_evidence WHERE path=?",(info["path"],)).fetchone()
+    if row is None or row[0]!=canonical(bound):return [],None
+    need(type(row[1]) is str and len(row[1])<=count(info["size"])*68+2,"CHECKPOINT_SIZE")
+    blocks=json.loads(row[1])
+    need(type(blocks) is list and len(blocks)<=count(info["size"]) and all(type(h) is str and HEX.fullmatch(h) for h in blocks),"CHECKPOINT_BLOCKS")
+    expected=manifest(info["size"],blocks) if len(blocks)==count(info["size"]) else None
+    need(row[2]==expected and row[3]==checkpoint_digest(bound,blocks),"CHECKPOINT_DIGEST")
+    return blocks,expected
+
+def save(db,info,bound,blocks):
+    complete=manifest(info["size"],blocks) if len(blocks)==count(info["size"]) else None
+    with db:
+        db.execute("""INSERT INTO migration_block_evidence(path,binding,blocks,manifest_sha256,checkpoint_sha256,checked_utc)
+            VALUES(?,?,?,?,?,?) ON CONFLICT(path) DO UPDATE SET binding=excluded.binding,
+            blocks=excluded.blocks,manifest_sha256=excluded.manifest_sha256,checkpoint_sha256=excluded.checkpoint_sha256,checked_utc=excluded.checked_utc""",
+            (info["path"],canonical(bound),canonical(blocks),complete,checkpoint_digest(bound,blocks),space.stamp()))
+    return complete
+
+def rows(db,roots,device,phase,cursor):
+    marks=",".join("?" for _ in roots)
+    condition="f.size>?" if phase=="large" else "f.size<=?"
+    return db.execute(f"""SELECT f.rowid,f.path,f.root,f.size,f.mtime_ns,f.generation
+      FROM files f JOIN scopes s ON s.root=f.root AND s.generation=f.generation
+      WHERE f.root IN ({marks}) AND s.device=? AND f.rowid>? AND {condition}
+      ORDER BY f.rowid LIMIT ?""",(*roots,device,cursor,LARGE_PRIORITY,MAX_ROWS)).fetchall()
+
+def scope_signature(db,roots,device):
+    return [list(db.execute("SELECT root,generation,state,errors FROM scopes WHERE root=? AND device=?",(r,device)).fetchone() or ()) for r in sorted(roots)]
+
+def step(db,role,medium,progress,*,roots,mounted,ready,epoch,clock=time.monotonic,wall=time.time):
+    """One bounded batch, under the established scheduler and catalog locks."""
+    result=dict(progress)
+    result.update(data_action="NONE",authorizes_deletion=False,authorizes_migration=False,
+                  full_backup_verified=False)
+    def out(state,reason):return state,{**result,"reason":reason}
+    why=ready()
+    if why:return out("WAIT_RESOURCES",why)
+    if not roots or mounted(role)!=medium:return out("WAIT_MEDIA","MEDIA_OR_SCOPE")
+    signature=scope_signature(db,roots,medium[2])
+    if not all(signature):return out("WAIT_PROOF","SCOPE_UNKNOWN")
+    if any(s[2] not in ("COMPLETE","PARTIAL") for s in signature):
+        return out("WAIT_PROOF","INVENTORY_IN_PROGRESS")
+    scope_key=hashlib.sha256(canonical(signature).encode()).hexdigest()
+    if result.get("scope_key")!=scope_key or result.get("epoch")!=epoch or (
+            result.get("cycle_finished") and wall()>=result.get("next_review",0)):
+        result=dict(data_action="NONE",authorizes_deletion=False,authorizes_migration=False,
+                    full_backup_verified=False,scope_key=scope_key,epoch=epoch,phase="large",
+                    cursor=0,whole_sha_files=0,block_manifest_files=0,covered_bytes=0,blocked=0,attempted_read_bytes=0)
+    if result.get("cycle_finished"):return out("WAIT_PROOF","COVERAGE_REVIEW_REQUIRED")
+    need(result.get("phase") in ("large","remaining") and type(result.get("cursor")) is int and result["cursor"]>=0,"CURSOR")
+    setup(db)
+    work=rows(db,roots,medium[2],result["phase"],result["cursor"])
+    deadline=clock()+25
+    remaining=SLICE
+    for rid,path,root,size,mtime,generation in work:
+        if clock()>=deadline or remaining<=0:return out("CONTINUE","SLICE_LIMIT")
+        if mounted(role)!=medium:return out("WAIT_MEDIA","MEDIA_CHANGED")
+        why=ready()
+        if why:return out("WAIT_RESOURCES",why)
+        info=space.current_record(db,path,root,size,mtime,medium[2])
+        if info is None:
+            result["blocked"]+=1;result["cursor"]=rid;continue
+        try:
+            fd=open_file(info);os.close(fd)
+            sample,full=space.load_cached(db,info)
+            if type(full) is str and HEX.fullmatch(full):
+                result["whole_sha_files"]+=1
+            elif size<=BLOCK:
+                if size>remaining:return out("CONTINUE","SLICE_BYTES")
+                remaining-=size;result["attempted_read_bytes"]+=size
+                full=space.full_digest(info,deadline,max_size=BLOCK)
+                if mounted(role)!=medium:return out("WAIT_MEDIA","MEDIA_CHANGED")
+                space.save_cached(db,info,sample,full);db.commit()
+                result["whole_sha_files"]+=1
+            elif size>MAX_FILE:
+                result["blocked"]+=1;result["cursor"]=rid;continue
+            else:
+                bound=binding(info,epoch,medium[1])
+                blocks,complete=load(db,info,bound)
+                while complete is None:
+                    if clock()>=deadline or remaining<min(BLOCK,size-len(blocks)*BLOCK):
+                        return out("CONTINUE","SLICE_LIMIT")
+                    why=ready()
+                    if why:return out("WAIT_RESOURCES",why)
+                    n=min(BLOCK,size-len(blocks)*BLOCK)
+                    remaining-=n;result["attempted_read_bytes"]+=n
+                    h=read_block(info,len(blocks),deadline,clock=clock)
+                    if mounted(role)!=medium:return out("WAIT_MEDIA","MEDIA_CHANGED")
+                    blocks.append(h);complete=save(db,info,bound,blocks)
+                result["block_manifest_files"]+=1
+            result["covered_bytes"]+=size
+            result["cursor"]=rid
+        except TimeoutError:
+            return out("WAIT_RESOURCES","SLICE_TIME")
+        except (OSError,ValueError):
+            result["blocked"]+=1;result["cursor"]=rid
+    if len(work)==MAX_ROWS:return out("CONTINUE","SLICE_ROWS")
+    if result["phase"]=="large":
+        result.update(phase="remaining",cursor=0)
+        return out("CONTINUE","LARGE_PASS_FINISHED")
+    result.update(cycle_finished=True,next_review=int(wall())+86400,
+                  partial_scope=any(s[2]!="COMPLETE" or s[3] for s in signature))
+    return out("WAIT_PROOF","COVERAGE_REVIEW_REQUIRED")

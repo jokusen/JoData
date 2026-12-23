@@ -58,6 +58,7 @@ SPECS = {
     "dubletten-planung": ("analyse", 4, 3600, 140),
     "medien-foto-pruefung": ("analyse", 5, 86400, 180),
     "medien-audio-pruefung": ("analyse", 5, 86400, 240),
+    "migration-hash/WD30_RO": ("analyse", 4, 86400, 300),
     "dubletten-pruefung": ("analyse", 2, 3600, 0),
     "dubletten-ausfuehrung": ("none", 3, 300, 0),
     "migration-ausfuehrung": ("none", 3, 900, 0),
@@ -735,6 +736,34 @@ def dispatch(name, progress, *, cache_lock=None):
                           reports=autopilot.REPORTS,mounted=mounted,host_health=passive_host_health,
                           load_reason=background_load_reason,workload_reason=guard.reason,
                           lock=cache_lock,catalog_path=autopilot.DATABASE)
+    if name == "migration-hash/WD30_RO":
+        import migration_hash as mh
+        import duplicate_review_cycle7 as health
+        import jodata_workload_guard as guard
+        role="WD30_RO"
+        if not health.held_lock(cache_lock,autopilot.REPORTS):
+            return "WAIT_RESOURCES",{**progress,"reason":"OWNER_LOCK_REQUIRED"}
+        def ready():
+            return (guard.reason() or background_load_reason() or health.io_reason()
+                    or (None if health.health_ok({role},passive_host_health) else "HEALTH"))
+        why=ready()
+        if why:return "WAIT_RESOURCES",{**progress,"reason":why}
+        medium=mounted(role)
+        if not medium:return "WAIT_MEDIA",{**progress,"reason":"MEDIA_UNCONFIRMED"}
+        def mount_epoch():
+            boot=Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+            row=subprocess.check_output(["findmnt","-rn","-M",str(medium[0]),"-o","ID,OPTIONS"],
+                                        text=True,timeout=4).strip().split()
+            if len(row)!=2 or not row[0].isdigit() or "ro" not in row[1].split(","):
+                raise ValueError("MIGRATION_READ_ONLY_MOUNT_REQUIRED")
+            return boot+":"+row[0]
+        epoch=mount_epoch()
+        def checked_mount(name):
+            found=mounted(name)
+            return found if found==medium and mount_epoch()==epoch else None
+        with catalog() as db:
+            return mh.step(db,role,medium,progress,roots=roots_for(db,role,medium[0],medium[2]),
+                           mounted=checked_mount,ready=ready,epoch=epoch)
     if name == "projekt-transportcache":
         import project_backup_pack_cache as cache
         return cache.tick(project_backup_jobs, progress, cache_lock)
