@@ -58,7 +58,7 @@ SPECS = {
     "dubletten-planung": ("analyse", 4, 3600, 140),
     "medien-foto-pruefung": ("analyse", 5, 86400, 180),
     "medien-audio-pruefung": ("analyse", 5, 86400, 240),
-    "migration-hash/WD30_RO": ("analyse", 4, 86400, 300),
+    "migration-hash/WD30_RO": ("analyse", 2, 86400, 300),
     "dubletten-pruefung": ("analyse", 2, 3600, 0),
     "dubletten-ausfuehrung": ("none", 3, 300, 0),
     "migration-ausfuehrung": ("none", 3, 900, 0),
@@ -230,7 +230,14 @@ def large_cross_disk_candidates(db, roots):
     """, (64*1024**2, GIB, *roots)).fetchall()
 
 
-def hash_slice(db, role, medium, progress):
+def analysis_pressure_reason():
+    # Use the same host-wide PSI admission rule as migration and media review.
+    # No new threshold, no special permission for older readers.
+    from duplicate_review_cycle7 import io_reason
+    return background_load_reason() or io_reason()
+
+
+def hash_slice(db, role, medium, progress, *, ready=analysis_pressure_reason):
     roots = roots_for(db, role, medium[0], medium[2])
     if not roots:
         return "WAIT_PROOF", progress
@@ -246,6 +253,9 @@ def hash_slice(db, role, medium, progress):
     priority_rows = [] if cursor else large_cross_disk_candidates(db, roots)
     work = [(True, row) for row in priority_rows] + [(False, row) for row in rows]
     for priority, (rid, path, root, device, size, mtime) in work:
+        why=ready()
+        if why:
+            return "WAIT_RESOURCES", {"cursor": cursor, **stats, "reason": why}
         if priority and remaining - size < GIB:
             continue
         if time.monotonic() >= deadline:
@@ -264,6 +274,9 @@ def hash_slice(db, role, medium, progress):
                     break
                 if mounted(role) != medium:
                     return "WAIT_MEDIA", {"cursor": cursor, **stats}
+                why=ready()
+                if why:
+                    return "WAIT_RESOURCES", {"cursor": cursor, **stats, "reason": why}
                 remaining -= size
                 try:
                     digest = space_optimizer.full_digest(info, deadline, max_size=max_size)
@@ -293,7 +306,7 @@ def setup_content(db):
     db.commit()
 
 
-def inspect_slice(db, role, medium, progress):
+def inspect_slice(db, role, medium, progress, *, ready=analysis_pressure_reason):
     roots = roots_for(db, role, medium[0], medium[2])
     if not roots:
         return "WAIT_PROOF", progress
@@ -304,6 +317,9 @@ def inspect_slice(db, role, medium, progress):
     deadline = time.monotonic() + 27
     rows = catalog_rows(db, roots, cursor, 200)
     for rid, path, root, device, size, mtime in rows:
+        why=ready()
+        if why:
+            return "WAIT_RESOURCES", {"cursor": cursor, **stats, "reason": why}
         available = deadline - time.monotonic()
         if available < 3:
             break
@@ -325,6 +341,9 @@ def inspect_slice(db, role, medium, progress):
                 if old and old[:5] == fingerprint and (old[5] == "OK" or old[6] > time.time()):
                     stats["cached"] += 1
                 else:
+                    why=ready()
+                    if why:
+                        return "WAIT_RESOURCES", {"cursor": cursor, **stats, "reason": why}
                     try:
                         result = topic_catalog.inspect_file(
                             kind, (path, root, device, size, mtime),
@@ -824,6 +843,12 @@ def dispatch(name, progress, *, cache_lock=None):
             raise
         return "DONE", {"last_success_utc": autopilot.stamp(),
                         "note": "Fachbericht enthält das Prüfergebnis; Durchlauf ist keine Sicherungsfreigabe"}
+    # Do not open the catalog or run legacy content readers while the
+    # established analysis admission gate is closed.
+    if name.startswith(("sha256/", "inhalt/")):
+        why=analysis_pressure_reason()
+        if why:
+            return "WAIT_RESOURCES", {**progress, "reason": why}
     with catalog() as db:
         if name == "migration-ausfuehrung":
             return genehmigte_kopie.run(db, autopilot.REPORTS, mounted, roots_for, progress)
@@ -841,7 +866,7 @@ def dispatch(name, progress, *, cache_lock=None):
         if operation == "inventur":
             return inventory(db, role, medium)
         if operation == "sha256":
-            return hash_slice(db, role, medium, progress)
+            return hash_slice(db, role, medium, progress, ready=analysis_pressure_reason)
         if operation == "inhalt":
-            return inspect_slice(db, role, medium, progress)
+            return inspect_slice(db, role, medium, progress, ready=analysis_pressure_reason)
     raise ValueError("unknown job")
