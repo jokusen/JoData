@@ -231,7 +231,8 @@ def claim(db, now):
 
 def work_metrics(job, state, progress):
     operation = job["name"].split("/", 1)[0]
-    if state not in {"DONE", "CONTINUE"}:
+    if state not in {"DONE", "CONTINUE"} and not (
+            state == "WAIT_RESOURCES" and operation in {"sha256", "inhalt"} and progress.get("cursor",0)>0):
         return {}
     if operation == "inventur":
         return {"inventoried": progress.get("new_metadata_entries", progress.get("indexed", 0))}
