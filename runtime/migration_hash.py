@@ -15,6 +15,7 @@ import space_optimizer as space
 
 BLOCK=16*1024**2
 SLICE=128*1024**2
+MAX_SLICE=512*1024**2
 MAX_FILE=256*1024**3
 MAX_ROWS=32
 LARGE_PRIORITY=2*1024**3
@@ -108,7 +109,22 @@ def rows(db,roots,device,phase,cursor):
 def scope_signature(db,roots,device):
     return [list(db.execute("SELECT root,generation,state,errors FROM scopes WHERE root=? AND device=?",(r,device)).fetchone() or ()) for r in sorted(roots)]
 
-def step(db,role,medium,progress,*,roots,mounted,ready,epoch,clock=time.monotonic,wall=time.time):
+def adaptive_budget(pressure_text):
+    """Only choose a larger bounded slice on a known low-pressure snapshot."""
+    try:
+        full=[line.split() for line in pressure_text.splitlines() if line.startswith("full ")]
+        if len(full)!=1 or len(full[0])<3:
+            return SLICE
+        fields=dict(item.split("=",1) for item in full[0][1:])
+        a,b=float(fields["avg10"]),float(fields["avg60"])
+        if 0<=a<=0.15 and 0<=b<=0.5:return MAX_SLICE
+        if 0<=a<=0.5 and 0<=b<=1:return min(MAX_SLICE,SLICE*2)
+    except (ValueError,KeyError,AttributeError):
+        pass
+    return SLICE
+
+
+def step(db,role,medium,progress,*,roots,mounted,ready,epoch,clock=time.monotonic,wall=time.time,budget=None):
     """One bounded batch, under the established scheduler and catalog locks."""
     result=dict(progress)
     result.update(data_action="NONE",authorizes_deletion=False,authorizes_migration=False,
@@ -132,7 +148,9 @@ def step(db,role,medium,progress,*,roots,mounted,ready,epoch,clock=time.monotoni
     setup(db)
     work=rows(db,roots,medium[2],result["phase"],result["cursor"])
     deadline=clock()+25
-    remaining=SLICE
+    remaining=SLICE if budget is None else budget
+    need(type(remaining) is int and SLICE<=remaining<=MAX_SLICE,"SLICE_BUDGET")
+    result["slice_budget_bytes"]=remaining
     for rid,path,root,size,mtime,generation in work:
         if clock()>=deadline or remaining<=0:return out("CONTINUE","SLICE_LIMIT")
         if mounted(role)!=medium:return out("WAIT_MEDIA","MEDIA_CHANGED")

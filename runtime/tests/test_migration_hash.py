@@ -134,3 +134,20 @@ class MigrationHashTests(unittest.TestCase):
         with patch.object(m.space,"full_digest") as read:
             state,p=self.step(self.remaining())
             read.assert_not_called();self.assertEqual(p["whole_sha_files"],1)
+
+    def test_adaptive_slice_still_checks_pressure_per_block(self):
+        self.add("large",bytes(range(200)))
+        p=self.remaining()
+        gate=Mock(side_effect=[None,None,None,"IO_PRESSURE"])
+        s,p=self.step(p,budget=256,ready=gate)
+        self.assertEqual((s,p["reason"],p["cursor"]),("WAIT_RESOURCES","IO_PRESSURE",0))
+        self.assertEqual(p["slice_budget_bytes"],256)
+        self.assertEqual(len(json.loads(self.db.execute("SELECT blocks FROM migration_block_evidence").fetchone()[0])),1)
+    def test_larger_budget_finishes_within_same_slice(self):
+        self.add("large",bytes(range(200)))
+        s,p=self.step(self.remaining(),budget=256)
+        self.assertEqual((s,p["block_manifest_files"],p["attempted_read_bytes"]),("WAIT_PROOF",1,200))
+    def test_invalid_budget_refused(self):
+        p=self.remaining()
+        for bad in (127,True,m.MAX_SLICE+1):
+            with self.assertRaisesRegex(ValueError,"SLICE_BUDGET"):self.step(p,budget=bad)

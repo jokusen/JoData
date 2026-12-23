@@ -780,9 +780,13 @@ def dispatch(name, progress, *, cache_lock=None):
         def checked_mount(name):
             found=mounted(name)
             return found if found==medium and mount_epoch()==epoch else None
+        try:
+            budget=mh.adaptive_budget(Path("/proc/pressure/io").read_text())
+        except OSError:
+            budget=mh.SLICE
         with catalog() as db:
             return mh.step(db,role,medium,progress,roots=roots_for(db,role,medium[0],medium[2]),
-                           mounted=checked_mount,ready=ready,epoch=epoch)
+                           mounted=checked_mount,ready=ready,epoch=epoch,budget=budget)
     if name == "projekt-transportcache":
         import project_backup_pack_cache as cache
         return cache.tick(project_backup_jobs, progress, cache_lock)
