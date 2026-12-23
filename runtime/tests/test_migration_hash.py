@@ -1,0 +1,136 @@
+"""Portable bounded proof tests; no physical media or live DB."""
+import hashlib,json,os,sqlite3,tempfile,time,unittest
+from pathlib import Path
+from unittest.mock import patch,Mock
+import migration_hash as m
+import daueraufgaben as tasks
+
+class MigrationHashTests(unittest.TestCase):
+    def setUp(self):
+        tmp=tempfile.TemporaryDirectory();self.addCleanup(tmp.cleanup)
+        self.root=Path(tmp.name)
+        self.db=sqlite3.connect(":memory:");self.addCleanup(self.db.close)
+        self.dev=self.root.stat().st_dev
+        self.medium=(self.root,"fixture-uuid",self.dev)
+        self.db.executescript("""CREATE TABLE files(path TEXT PRIMARY KEY,root TEXT,generation TEXT,size INTEGER,mtime_ns INTEGER);
+        CREATE TABLE scopes(root TEXT PRIMARY KEY,device INTEGER,generation TEXT,state TEXT,errors INTEGER);""")
+        self.db.execute("INSERT INTO scopes VALUES(?,?,?,?,?)",(str(self.root),self.dev,"g1","COMPLETE",0))
+        self.db.commit()
+        self.block=patch.object(m,"BLOCK",64);self.block.start();self.addCleanup(self.block.stop)
+        self.slice=patch.object(m,"SLICE",128);self.slice.start();self.addCleanup(self.slice.stop)
+    def add(self,name,data):
+        p=self.root/name;p.write_bytes(data);s=p.stat()
+        self.db.execute("INSERT INTO files VALUES(?,?,?,?,?)",(str(p),str(self.root),"g1",s.st_size,s.st_mtime_ns));self.db.commit()
+        return p
+    def step(self,p=None,**kw):
+        opts=dict(roots=[str(self.root)],mounted=lambda r:self.medium,ready=lambda:None,epoch="boot-1",clock=time.monotonic,wall=lambda:100)
+        opts.update(kw)
+        return m.step(self.db,"fixture",self.medium,p or {},**opts)
+    def remaining(self):
+        state,p=self.step()
+        self.assertEqual(p["phase"],"remaining")
+        return p
+    def test_resume_and_separate_manifest(self):
+        raw=bytes(range(200));path=self.add("large.bin",raw)
+        s,p=self.step(self.remaining())
+        self.assertEqual((s,p["cursor"]),("CONTINUE",0))
+        row=self.db.execute("SELECT blocks,manifest_sha256 FROM migration_block_evidence").fetchone()
+        self.assertEqual(len(json.loads(row[0])),2);self.assertIsNone(row[1])
+        s,p=self.step(p)
+        self.assertEqual(s,"WAIT_PROOF");self.assertEqual(p["block_manifest_files"],1)
+        row=self.db.execute("SELECT blocks,manifest_sha256 FROM migration_block_evidence").fetchone()
+        expected=[hashlib.sha256(raw[i:i+64]).hexdigest() for i in range(0,len(raw),64)]
+        self.assertEqual(json.loads(row[0]),expected);self.assertEqual(row[1],m.manifest(len(raw),expected))
+        self.assertNotEqual(row[1],hashlib.sha256(raw).hexdigest())
+        self.assertEqual(self.db.execute("SELECT count(*) FROM space_hash_evidence").fetchone()[0],0)
+        self.assertFalse(p["authorizes_migration"]);self.assertFalse(p["full_backup_verified"])
+    def test_small_and_empty_sha(self):
+        a=self.add("small",b"abc");b=self.add("empty",b"")
+        s,p=self.step(self.remaining());self.assertEqual(p["whole_sha_files"],2)
+        got=dict(self.db.execute("SELECT path,full_sha256 FROM space_hash_evidence"))
+        self.assertEqual(got,{str(a):hashlib.sha256(b"abc").hexdigest(),str(b):hashlib.sha256(b"").hexdigest()})
+    def test_binding_changes(self):
+        path=self.add("large",bytes(range(200)))
+        _,p=self.step(self.remaining())
+        info=m.space.current_record(self.db,str(path),str(self.root),200,path.stat().st_mtime_ns,self.dev)
+        original=m.binding(info,"boot-1","fixture-uuid")
+        self.assertEqual(len(m.load(self.db,info,original)[0]),2)
+        for k,v in (("epoch","boot-2"),("uuid","different")):
+            self.assertEqual(m.load(self.db,info,{**original,k:v}),([],None))
+        path.write_bytes(b"x"*200)
+        info2=m.space.current_record(self.db,str(path),str(self.root),200,path.stat().st_mtime_ns,self.dev)
+        self.assertEqual(m.load(self.db,info2,m.binding(info2,"boot-1","fixture-uuid")),([],None))
+    def test_timeout_preserves_partial(self):
+        self.add("large",bytes(range(200)));p=self.remaining()
+        original=m.read_block
+        with patch.object(m,"read_block",side_effect=[original(m.space.current_record(self.db,str(self.root/"large"),str(self.root),200,(self.root/"large").stat().st_mtime_ns,self.dev),0,100,clock=lambda:0),TimeoutError()]):
+            s,p=self.step(p)
+        self.assertEqual((s,p["cursor"]),("WAIT_RESOURCES",0))
+        self.assertEqual(len(json.loads(self.db.execute("SELECT blocks FROM migration_block_evidence").fetchone()[0])),1)
+    def test_stale_media(self):
+        self.add("small",b"x")
+        s,p=self.step(mounted=lambda r:None)
+        self.assertEqual(s,"WAIT_MEDIA")
+    def test_resource_gate(self):
+        with patch.object(m,"setup") as setup:
+            s,p=self.step(ready=lambda:"IO_PRESSURE")
+            self.assertEqual(s,"WAIT_RESOURCES");setup.assert_not_called()
+    def test_partial_scope_not_full_proof(self):
+        self.db.execute("UPDATE scopes SET state='PARTIAL',errors=1");self.db.commit()
+        self.add("x",b"x")
+        s,p=self.step(self.remaining());self.assertEqual(s,"WAIT_PROOF");self.assertTrue(p["partial_scope"])
+        self.assertFalse(p["authorizes_deletion"])
+    def test_link_refused(self):
+        p=self.add("small",b"x")
+        p.unlink();(self.root/"target").write_bytes(b"x");p.symlink_to("target")
+        s,p=self.step(self.remaining());self.assertEqual(p["blocked"],1)
+    def test_malformed_checkpoint_blocked(self):
+        self.add("large",bytes(range(200)));_,p=self.step(self.remaining())
+        self.db.execute("UPDATE migration_block_evidence SET blocks='[\"bad\"]'");self.db.commit()
+        s,p=self.step(p);self.assertEqual(p["blocked"],1)
+    def test_missing_manifest_digest(self):
+        raw=bytes(range(100));path=self.add("large",raw)
+        _,p=self.step(self.remaining())
+        info=m.space.current_record(self.db,str(path),str(self.root),len(raw),path.stat().st_mtime_ns,self.dev)
+        self.db.execute("UPDATE migration_block_evidence SET manifest_sha256=NULL");self.db.commit()
+        with self.assertRaisesRegex(ValueError,"CHECKPOINT_DIGEST"):m.load(self.db,info,m.binding(info,"boot-1","fixture-uuid"))
+    def test_caps_and_range(self):
+        p=self.add("a",b"abc")
+        info=m.space.current_record(self.db,str(p),str(self.root),3,p.stat().st_mtime_ns,self.dev)
+        with self.assertRaises(ValueError):m.read_block(info,1,100,clock=lambda:0)
+        with self.assertRaises(ValueError):m.manifest(100,["a"*64])
+    def test_scheduler_no_lock(self):
+        self.assertIn("migration-hash/WD30_RO",tasks.SPECS)
+        s,p=tasks.dispatch("migration-hash/WD30_RO",{},cache_lock=None)
+        self.assertEqual((s,p["reason"]),("WAIT_RESOURCES","OWNER_LOCK_REQUIRED"))
+
+    def test_inventory_generation_resets_cursor_not_unchanged_block_data(self):
+        path=self.add("large",bytes(range(200)));_,p=self.step(self.remaining())
+        self.db.execute("UPDATE scopes SET generation='g2'")
+        self.db.execute("UPDATE files SET generation='g2'");self.db.commit()
+        state,p=self.step(p);self.assertEqual(p["phase"],"remaining")
+        state,p=self.step(p)
+        self.assertEqual(p["block_manifest_files"],1)
+        self.assertEqual(p["attempted_read_bytes"],72)
+    def test_large_priority(self):
+        self.add("small",b"abc");self.add("large",bytes(range(200)))
+        with patch.object(m,"LARGE_PRIORITY",128):
+            state,p=self.step()
+            self.assertEqual((state,p["phase"],p["whole_sha_files"]),("CONTINUE","large",0))
+            state,p=self.step(p)
+            self.assertEqual((p["phase"],p["block_manifest_files"]),("remaining",1))
+            state,p=self.step(p)
+            self.assertEqual(p["whole_sha_files"],1)
+    def test_valid_hex_partial_corruption(self):
+        self.add("large",bytes(range(200)));_,p=self.step(self.remaining())
+        self.db.execute("UPDATE migration_block_evidence SET blocks=?",(json.dumps(["a"*64,"b"*64]),));self.db.commit()
+        state,p=self.step(p);self.assertEqual(p["blocked"],1)
+    def test_inventory_in_progress_waits(self):
+        self.db.execute("UPDATE scopes SET state='SCANNING'");self.db.commit()
+        state,p=self.step();self.assertEqual((state,p["reason"]),("WAIT_PROOF","INVENTORY_IN_PROGRESS"))
+    def test_cached_whole_sha_reused(self):
+        self.add("small",b"abc")
+        self.step(self.remaining())
+        with patch.object(m.space,"full_digest") as read:
+            state,p=self.step(self.remaining())
+            read.assert_not_called();self.assertEqual(p["whole_sha_files"],1)
