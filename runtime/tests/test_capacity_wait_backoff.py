@@ -20,7 +20,7 @@ class BackoffTests(unittest.TestCase):
         out=self.row(name)
         return out["due"]-self.now,json.loads(out["progress"])
     def test_bounded_repeated_wait_and_cursor(self):
-        for delay,streak in ((300,1),(900,2),(1800,3),(1800,3)):
+        for delay,streak in ((300,1),(900,2),(1800,3),(3600,4),(3600,4)):
             d,p=self.finish()
             self.assertEqual((d,p["capacity_wait_streak"],p["cursor"]),(delay,streak,7))
             self.now+=d

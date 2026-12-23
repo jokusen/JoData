@@ -216,12 +216,43 @@ def recover(db, now):
         """, (now,)).rowcount
 
 
-def claim(db, now):
+MIGRATION_WINDOW_JOB = "migration-hash/WD30_RO"
+
+
+def migration_window_candidate(db, now):
+    """Offer one low-load opportunity per three claims, not a second queue."""
+    attempts = db.execute("SELECT coalesce(sum(attempts),0) FROM jobs").fetchone()[0]
+    if attempts % 3:
+        return None
+    job = db.execute("SELECT * FROM jobs WHERE name=?", (MIGRATION_WINDOW_JOB,)).fetchone()
+    if not job or job["group_name"] != "analyse" or job["priority"] != 2:
+        return None
+    if job["state"] not in {"READY","CONTINUE","WAIT_RESOURCES"}:
+        return None
+    if job["due"] <= now:
+        return job
+    # Only the existing IO-pressure pause may be reconsidered early.
+    # No change to proof, health, media, retry or approval waits.
+    if job["state"] == "WAIT_RESOURCES" and job["last_finished"] is not None and job["last_finished"] <= now-60:
+        try:
+            previous = json.loads(job["progress"])
+        except (ValueError,TypeError):
+            return None
+        if isinstance(previous,dict) and previous.get("reason") == "IO_PRESSURE":
+            return job
+    return None
+
+
+def claim(db, now, *, migration_window=False):
     with db:
         job = db.execute("""
             SELECT * FROM jobs WHERE due<=? AND state!='RUNNING'
             ORDER BY CASE WHEN priority=0 THEN 0 ELSE 1 END, (priority * 45 + due), due, name LIMIT 1
         """, (now,)).fetchone()
+        if migration_window and (job is None or job["priority"] != 0):
+            preferred = migration_window_candidate(db,now)
+            if preferred is not None:
+                job = preferred
         if job:
             db.execute("""
                 UPDATE jobs SET state='RUNNING',attempts=attempts+1,last_started=? WHERE name=?
@@ -264,11 +295,11 @@ def capacity_wait_backoff(job, state, progress, delay):
     count = 1
     if job["state"] == "WAIT_RESOURCES" and prior.get("reason") == CAPACITY_WAIT_REASON:
         previous = prior.get("capacity_wait_streak", 1)
-        if type(previous) is not int or not 1 <= previous <= 3:
+        if type(previous) is not int or not 1 <= previous <= 4:
             previous = 1
-        count = min(3, previous + 1)
+        count = min(4, previous + 1)
     progress["capacity_wait_streak"] = count
-    return (300, 900, 1800)[count-1], progress
+    return (300, 900, 1800, 3600)[count-1], progress
 
 def finish(db, job, state, progress, now):
     if state not in STATES:
@@ -349,9 +380,9 @@ th,td{border-bottom:1px solid #a4aeb7;padding:.42rem;text-align:left;vertical-al
     autopilot.atomic_private(reports / "dauerbetrieb.html", page + "".join(rows) + "</tbody></table></html>\n")
 
 
-def tick(db, dispatch, now=time.time, *, on_claim=None):
+def tick(db, dispatch, now=time.time, *, on_claim=None, migration_window=False):
     recover(db, int(now()))
-    job = claim(db, int(now()))
+    job = claim(db, int(now()), migration_window=migration_window)
     if not job:
         return None
     if on_claim:
@@ -457,7 +488,12 @@ def run_locked(args, parser, lock):
         return 0
     with closing(connect()) as db:
         register(db, tasks.SPECS, int(time.time()))
-        outcome = tick(db, lambda name, progress: tasks.dispatch(name, progress, cache_lock=lock), on_claim=report)
+        try:
+            migration_window = tasks.analysis_pressure_reason() is None
+        except (OSError,ValueError):
+            migration_window = False
+        outcome = tick(db, lambda name, progress: tasks.dispatch(name, progress, cache_lock=lock),
+                       on_claim=report, migration_window=migration_window)
         if outcome or not (REPORTS / "dauerbetrieb.html").exists():
             report(db)
     if outcome:

@@ -16,8 +16,9 @@ in the conventional full_sha256 column. It does not by itself establish
 equivalence to a conventional hash on another medium.
 
 The new table in the existing catalog stores block proofs and their checkpoint
-digest, not file data. Per tick: at most 128 MiB attempted reads, 32 paths and
-25 seconds of cooperative reading. A kernel-blocked read cannot be preempted
+digest, not file data. Per tick: 128 MiB default attempted reads, up to 512 MiB only at low
+pressure (see MIGRATION_IDLE_WINDOWS.md), 32 paths and 25 seconds of
+cooperative reading. A kernel-blocked read cannot be preempted
 by a Python time check; the existing outer service timeout still applies.
 Completed blocks are committed individually. Interrupted blocks are retried.
 A changed path/file identity, mount instance, boot or volume invalidates

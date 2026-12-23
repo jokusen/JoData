@@ -1,0 +1,73 @@
+"""Existing scheduler, synthetic queue and bounded admission only."""
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+import dauerbetrieb as d
+import migration_hash as m
+
+class IdleWindowTests(unittest.TestCase):
+    def setUp(self):
+        tmp=tempfile.TemporaryDirectory();self.addCleanup(tmp.cleanup)
+        self.db=d.connect(Path(tmp.name)/"queue.db");self.addCleanup(self.db.close)
+        self.now=1000;self.name=d.MIGRATION_WINDOW_JOB
+        d.register(self.db,{self.name:("analyse",2,86400,0),
+                            "old":("analyse",4,60,-1000)},self.now)
+    def row(self,name=None):
+        return self.db.execute("select * from jobs where name=?",(name or self.name,)).fetchone()
+    def choose(self,window=True):
+        return d.claim(self.db,self.now,migration_window=window)["name"]
+    def postpone(self,state,reason,elapsed=60):
+        with self.db:
+            self.db.execute("update jobs set state=?,progress=?,last_finished=?,due=? where name=?",
+                            (state,json.dumps({"reason":reason,"cursor":7}),self.now-elapsed,self.now+240,self.name))
+    def test_one_preferred_slot_per_three(self):
+        for i in range(6):
+            # Maintain a competing backlog, so a normal aged claim would
+            # never select migration. A naturally due claim is not a bonus.
+            with self.db:self.db.execute("update jobs set due=? where name='old'",(self.now-1000,))
+            name=self.choose()
+            self.assertEqual(name,self.name if i%3==0 else "old")
+            d.finish(self.db,self.row(name),"CONTINUE",{},self.now)
+            self.now+=1
+    def test_safety_priority_zero_always_wins(self):
+        d.register(self.db,{"safety":("nvme",0,300,0)},self.now)
+        self.assertEqual(self.choose(),"safety")
+    def test_disabled_window_preserves_aging(self):
+        self.assertEqual(self.choose(False),"old")
+    def test_early_reconsider_exact_pressure(self):
+        self.postpone("WAIT_RESOURCES","IO_PRESSURE")
+        self.assertEqual(self.choose(),self.name)
+        self.assertEqual(json.loads(self.row()["progress"])["cursor"],7)
+    def test_no_early_reconsider_other_reasons(self):
+        for state,reason in (("WAIT_RESOURCES","HEALTH"),("WAIT_RESOURCES","IO_PRESSURE_UNKNOWN"),
+                             ("WAIT_RESOURCES","SLICE_TIME"),("WAIT_MEDIA","MEDIA_CHANGED"),
+                             ("WAIT_PROOF","IO_PRESSURE"),("WAIT_APPROVAL","IO_PRESSURE"),
+                             ("RETRY","IO_PRESSURE"),("DONE","IO_PRESSURE")):
+            self.postpone(state,reason)
+            self.assertIsNone(d.migration_window_candidate(self.db,self.now))
+    def test_wait_at_least_one_minute(self):
+        self.postpone("WAIT_RESOURCES","IO_PRESSURE",59)
+        self.assertIsNone(d.migration_window_candidate(self.db,self.now))
+    def test_disabled_window_no_early_wake(self):
+        self.postpone("WAIT_RESOURCES","IO_PRESSURE")
+        self.assertEqual(self.choose(False),"old")
+    def test_bad_checkpoint_does_not_get_early_wake(self):
+        self.postpone("WAIT_RESOURCES","IO_PRESSURE")
+        for raw in ('{','[]','null'):
+            with self.db:self.db.execute("update jobs set progress=? where name=?",(raw,self.name))
+            self.assertIsNone(d.migration_window_candidate(self.db,self.now))
+    def test_running_and_wrong_role_not_preferred(self):
+        with self.db:self.db.execute("update jobs set state='RUNNING' where name=?",(self.name,))
+        self.assertIsNone(d.migration_window_candidate(self.db,self.now))
+        with self.db:self.db.execute("update jobs set state='READY',priority=3 where name=?",(self.name,))
+        self.assertIsNone(d.migration_window_candidate(self.db,self.now))
+    def test_adaptive_budget(self):
+        def sample(a,b):return "some avg10=0.1 avg60=0.2 avg300=0.3 total=7\nfull avg10="+str(a)+" avg60="+str(b)+" avg300=0.3 total=7"
+        self.assertEqual(m.adaptive_budget(sample(.1,.4)),512*1024**2)
+        self.assertEqual(m.adaptive_budget(sample(.4,.8)),256*1024**2)
+        for a,b in ((1.5,.4),(2.1,1.3),(-1,0),("nan",0),(0,"inf"),(.1,2)):
+            self.assertEqual(m.adaptive_budget(sample(a,b)),128*1024**2)
+        for raw in ("","full avg10=0.1","full garbage",None):
+            self.assertEqual(m.adaptive_budget(raw),128*1024**2)
