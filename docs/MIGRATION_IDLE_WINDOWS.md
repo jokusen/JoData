@@ -1,12 +1,19 @@
 # Migration idle windows
 The existing owner-locked single worker offers a preferred migration claim
-when its established memory/load/IO gate is open. At most one extra preference
-per three total claims, using existing attempt counters; priority-zero jobs
+when its established memory/load/IO gate is open. The ordinary preference is one in three total claims, with the productive
+pause exception described below; priority-zero jobs
 always win, and normal aged ordering remains for all other claims. No second
 worker, new timer, or direct dispatch. An exact IO_PRESSURE wait can be
 reconsidered after 60 seconds rather than the ordinary 300 seconds, only
-through such an opportunity. Other waits and authorization states are not
-advanced early. The migration dispatch still verifies workload, health, media,
+through such an opportunity. A productive exact IO_PRESSURE pause (fresh timing confirms successfully
+committed blocks) may instead be reconsidered after 20 seconds. Where other
+nonzero work is due, an ordinary nonzero claim must have intervened and the
+total claim count must be even. A priority-zero safety claim does not count
+as the intervening ordinary job. With no competing job, claim parity does
+not prevent a productive early resume. Zero-progress or invalid timing
+uses the original 60-second/one-in-three policy. Other waits and
+authorization states are not advanced early. This changes scheduling only,
+not IO, workload, health or proof admission. The migration dispatch still verifies workload, health, media,
 read-only mount and IO admission before reading and between blocks.
 
 The default byte budget is 128 MiB. A low full-PSI snapshot (avg10 <=0.5,
