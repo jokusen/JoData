@@ -23,6 +23,42 @@ SCHEME="sha256-blocks-v1"
 HEX=re.compile(r"[0-9a-f]{64}")
 FIELDS=("dev","inode","size","mtime","ctime","allocated","links")
 
+class PhaseTiming:
+    """Bounded current-slot aggregates; never paths, identities or digests."""
+    PHASES=frozenset(("owner_lock","workload_guard","load_guard","io_guard","health_guard",
+        "media_identity","mount_epoch","pressure_snapshot","catalog_open","catalog_roots",
+        "scope","catalog_setup","catalog_rows","file_identity","file_open","whole_hash_cache",
+        "whole_read","whole_commit","checkpoint_load","block_read","block_commit"))
+
+    def __init__(self,clock_ns=time.monotonic_ns):
+        self.clock_ns=clock_ns
+        self.started=clock_ns()
+        self.phases={}
+        self.read_bytes=0
+        self.committed_bytes=0
+        self.committed_blocks=0
+        self.budget_bytes=0
+
+    def call(self,phase,fn,*args,**kwargs):
+        if phase not in self.PHASES:
+            raise ValueError("TIMING_PHASE")
+        started=self.clock_ns()
+        try:
+            return fn(*args,**kwargs)
+        finally:
+            elapsed=max(0,(self.clock_ns()-started)//1000)
+            row=self.phases.setdefault(phase,{"calls":0,"total_us":0,"max_us":0})
+            row["calls"]+=1
+            row["total_us"]+=elapsed
+            row["max_us"]=max(row["max_us"],elapsed)
+
+    def snapshot(self):
+        return dict(version=1,wall_us=max(0,(self.clock_ns()-self.started)//1000),
+                    phases={k:dict(v) for k,v in self.phases.items()},
+                    read_bytes=self.read_bytes,committed_bytes=self.committed_bytes,
+                    committed_blocks=self.committed_blocks,budget_bytes=self.budget_bytes)
+
+
 def need(ok,message):
     if not ok:raise ValueError(message)
 
@@ -124,8 +160,9 @@ def adaptive_budget(pressure_text):
     return SLICE
 
 
-def step(db,role,medium,progress,*,roots,mounted,ready,epoch,clock=time.monotonic,wall=time.time,budget=None):
+def step(db,role,medium,progress,*,roots,mounted,ready,epoch,clock=time.monotonic,wall=time.time,budget=None,timing=None):
     """One bounded batch, under the established scheduler and catalog locks."""
+    measure=timing.call if timing is not None else lambda phase,fn,*args,**kw:fn(*args,**kw)
     result=dict(progress)
     result.update(data_action="NONE",authorizes_deletion=False,authorizes_migration=False,
                   full_backup_verified=False)
@@ -133,7 +170,7 @@ def step(db,role,medium,progress,*,roots,mounted,ready,epoch,clock=time.monotoni
     why=ready()
     if why:return out("WAIT_RESOURCES",why)
     if not roots or mounted(role)!=medium:return out("WAIT_MEDIA","MEDIA_OR_SCOPE")
-    signature=scope_signature(db,roots,medium[2])
+    signature=measure("scope",scope_signature,db,roots,medium[2])
     if not all(signature):return out("WAIT_PROOF","SCOPE_UNKNOWN")
     if any(s[2] not in ("COMPLETE","PARTIAL") for s in signature):
         return out("WAIT_PROOF","INVENTORY_IN_PROGRESS")
@@ -145,37 +182,42 @@ def step(db,role,medium,progress,*,roots,mounted,ready,epoch,clock=time.monotoni
                     cursor=0,whole_sha_files=0,block_manifest_files=0,covered_bytes=0,blocked=0,attempted_read_bytes=0)
     if result.get("cycle_finished"):return out("WAIT_PROOF","COVERAGE_REVIEW_REQUIRED")
     need(result.get("phase") in ("large","remaining") and type(result.get("cursor")) is int and result["cursor"]>=0,"CURSOR")
-    setup(db)
-    work=rows(db,roots,medium[2],result["phase"],result["cursor"])
+    measure("catalog_setup",setup,db)
+    work=measure("catalog_rows",rows,db,roots,medium[2],result["phase"],result["cursor"])
     deadline=clock()+25
     remaining=SLICE if budget is None else budget
     need(type(remaining) is int and SLICE<=remaining<=MAX_SLICE,"SLICE_BUDGET")
     result["slice_budget_bytes"]=remaining
+    if timing is not None:timing.budget_bytes=remaining
     for rid,path,root,size,mtime,generation in work:
         if clock()>=deadline or remaining<=0:return out("CONTINUE","SLICE_LIMIT")
         if mounted(role)!=medium:return out("WAIT_MEDIA","MEDIA_CHANGED")
         why=ready()
         if why:return out("WAIT_RESOURCES",why)
-        info=space.current_record(db,path,root,size,mtime,medium[2])
+        info=measure("file_identity",space.current_record,db,path,root,size,mtime,medium[2])
         if info is None:
             result["blocked"]+=1;result["cursor"]=rid;continue
         try:
-            fd=open_file(info);os.close(fd)
-            sample,full=space.load_cached(db,info)
+            fd=measure("file_open",open_file,info);os.close(fd)
+            sample,full=measure("whole_hash_cache",space.load_cached,db,info)
             if type(full) is str and HEX.fullmatch(full):
                 result["whole_sha_files"]+=1
             elif size<=BLOCK:
                 if size>remaining:return out("CONTINUE","SLICE_BYTES")
                 remaining-=size;result["attempted_read_bytes"]+=size
-                full=space.full_digest(info,deadline,max_size=BLOCK)
+                full=measure("whole_read",space.full_digest,info,deadline,max_size=BLOCK)
+                if timing is not None:timing.read_bytes+=size
                 if mounted(role)!=medium:return out("WAIT_MEDIA","MEDIA_CHANGED")
-                space.save_cached(db,info,sample,full);db.commit()
+                def commit_whole():
+                    space.save_cached(db,info,sample,full);db.commit()
+                measure("whole_commit",commit_whole)
+                if timing is not None:timing.committed_bytes+=size
                 result["whole_sha_files"]+=1
             elif size>MAX_FILE:
                 result["blocked"]+=1;result["cursor"]=rid;continue
             else:
                 bound=binding(info,epoch,medium[1])
-                blocks,complete=load(db,info,bound)
+                blocks,complete=measure("checkpoint_load",load,db,info,bound)
                 while complete is None:
                     if clock()>=deadline or remaining<min(BLOCK,size-len(blocks)*BLOCK):
                         return out("CONTINUE","SLICE_LIMIT")
@@ -183,9 +225,12 @@ def step(db,role,medium,progress,*,roots,mounted,ready,epoch,clock=time.monotoni
                     if why:return out("WAIT_RESOURCES",why)
                     n=min(BLOCK,size-len(blocks)*BLOCK)
                     remaining-=n;result["attempted_read_bytes"]+=n
-                    h=read_block(info,len(blocks),deadline,clock=clock)
+                    h=measure("block_read",read_block,info,len(blocks),deadline,clock=clock)
+                    if timing is not None:timing.read_bytes+=n
                     if mounted(role)!=medium:return out("WAIT_MEDIA","MEDIA_CHANGED")
-                    blocks.append(h);complete=save(db,info,bound,blocks)
+                    blocks.append(h);complete=measure("block_commit",save,db,info,bound,blocks)
+                    if timing is not None:
+                        timing.committed_bytes+=n;timing.committed_blocks+=1
                 result["block_manifest_files"]+=1
             result["covered_bytes"]+=size
             result["cursor"]=rid

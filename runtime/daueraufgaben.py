@@ -1,6 +1,6 @@
 """Local JoData job adapters. Each tick performs one bounded batch."""
 
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, ExitStack
 import fcntl
 import hashlib
 import json
@@ -747,6 +747,45 @@ def background_load_reason():
     return None
 
 
+def migration_dispatch(progress,cache_lock):
+    import migration_hash as mh
+    import duplicate_review_cycle7 as health
+    import jodata_workload_guard as guard
+    timing=mh.PhaseTiming()
+    def execute():
+        role="WD30_RO"
+        if not timing.call("owner_lock",health.held_lock,cache_lock,autopilot.REPORTS):
+            return "WAIT_RESOURCES",{**progress,"reason":"OWNER_LOCK_REQUIRED"}
+        def ready():
+            return (timing.call("workload_guard",guard.reason) or timing.call("load_guard",background_load_reason) or timing.call("io_guard",health.io_reason)
+                    or (None if timing.call("health_guard",health.health_ok,{role},passive_host_health) else "HEALTH"))
+        why=ready()
+        if why:return "WAIT_RESOURCES",{**progress,"reason":why}
+        medium=timing.call("media_identity",mounted,role)
+        if not medium:return "WAIT_MEDIA",{**progress,"reason":"MEDIA_UNCONFIRMED"}
+        def mount_epoch():
+            boot=Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+            row=subprocess.check_output(["findmnt","-rn","-M",str(medium[0]),"-o","ID,OPTIONS"],
+                                        text=True,timeout=4).strip().split()
+            if len(row)!=2 or not row[0].isdigit() or "ro" not in row[1].split(","):
+                raise ValueError("MIGRATION_READ_ONLY_MOUNT_REQUIRED")
+            return boot+":"+row[0]
+        epoch=timing.call("mount_epoch",mount_epoch)
+        def checked_mount(name):
+            found=timing.call("media_identity",mounted,name)
+            return found if found==medium and timing.call("mount_epoch",mount_epoch)==epoch else None
+        try:
+            budget=mh.adaptive_budget(timing.call("pressure_snapshot",Path("/proc/pressure/io").read_text))
+        except OSError:
+            budget=mh.SLICE
+        with ExitStack() as stack:
+            db=timing.call("catalog_open",stack.enter_context,catalog())
+            return mh.step(db,role,medium,progress,roots=timing.call("catalog_roots",roots_for,db,role,medium[0],medium[2]),
+                           mounted=checked_mount,ready=ready,epoch=epoch,budget=budget,timing=timing)
+    state,result=execute()
+    return state,{**result,"migration_timing":timing.snapshot()}
+
+
 def dispatch(name, progress, *, cache_lock=None):
     if name in {"medien-foto-pruefung", "medien-audio-pruefung"}:
         import media_review as media
@@ -756,37 +795,7 @@ def dispatch(name, progress, *, cache_lock=None):
                           load_reason=background_load_reason,workload_reason=guard.reason,
                           lock=cache_lock,catalog_path=autopilot.DATABASE)
     if name == "migration-hash/WD30_RO":
-        import migration_hash as mh
-        import duplicate_review_cycle7 as health
-        import jodata_workload_guard as guard
-        role="WD30_RO"
-        if not health.held_lock(cache_lock,autopilot.REPORTS):
-            return "WAIT_RESOURCES",{**progress,"reason":"OWNER_LOCK_REQUIRED"}
-        def ready():
-            return (guard.reason() or background_load_reason() or health.io_reason()
-                    or (None if health.health_ok({role},passive_host_health) else "HEALTH"))
-        why=ready()
-        if why:return "WAIT_RESOURCES",{**progress,"reason":why}
-        medium=mounted(role)
-        if not medium:return "WAIT_MEDIA",{**progress,"reason":"MEDIA_UNCONFIRMED"}
-        def mount_epoch():
-            boot=Path("/proc/sys/kernel/random/boot_id").read_text().strip()
-            row=subprocess.check_output(["findmnt","-rn","-M",str(medium[0]),"-o","ID,OPTIONS"],
-                                        text=True,timeout=4).strip().split()
-            if len(row)!=2 or not row[0].isdigit() or "ro" not in row[1].split(","):
-                raise ValueError("MIGRATION_READ_ONLY_MOUNT_REQUIRED")
-            return boot+":"+row[0]
-        epoch=mount_epoch()
-        def checked_mount(name):
-            found=mounted(name)
-            return found if found==medium and mount_epoch()==epoch else None
-        try:
-            budget=mh.adaptive_budget(Path("/proc/pressure/io").read_text())
-        except OSError:
-            budget=mh.SLICE
-        with catalog() as db:
-            return mh.step(db,role,medium,progress,roots=roots_for(db,role,medium[0],medium[2]),
-                           mounted=checked_mount,ready=ready,epoch=epoch,budget=budget)
+        return migration_dispatch(progress,cache_lock)
     if name == "projekt-transportcache":
         import project_backup_pack_cache as cache
         return cache.tick(project_backup_jobs, progress, cache_lock)

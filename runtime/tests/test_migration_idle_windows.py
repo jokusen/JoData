@@ -71,3 +71,16 @@ class IdleWindowTests(unittest.TestCase):
             self.assertEqual(m.adaptive_budget(sample(a,b)),128*1024**2)
         for raw in ("","full avg10=0.1","full garbage",None):
             self.assertEqual(m.adaptive_budget(raw),128*1024**2)
+
+    def test_failed_dispatch_cannot_republish_old_timing(self):
+        with self.db:
+            self.db.execute("UPDATE jobs SET progress=?,due=? WHERE name=?",
+                            (json.dumps({"cursor":7,"migration_timing":{"stale":True}}),self.now,self.name))
+        def dispatch(name,progress):
+            self.assertEqual(name,self.name)
+            self.assertNotIn("migration_timing",progress)
+            raise OSError("fixture")
+        self.assertEqual(d.tick(self.db,dispatch,now=lambda:self.now,migration_window=True),(self.name,"RETRY"))
+        got=json.loads(self.row()["progress"])
+        self.assertEqual(got["cursor"],7)
+        self.assertNotIn("migration_timing",got)

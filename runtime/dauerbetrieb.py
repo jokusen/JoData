@@ -388,6 +388,8 @@ def tick(db, dispatch, now=time.time, *, on_claim=None, migration_window=False):
     if on_claim:
         on_claim(db)
     progress = json.loads(job["progress"])
+    if job["name"]==MIGRATION_WINDOW_JOB:
+        progress.pop("migration_timing",None)
     try:
         state, progress = dispatch(job["name"], progress)
         if state not in STATES:
@@ -492,12 +494,26 @@ def run_locked(args, parser, lock):
             migration_window = tasks.analysis_pressure_reason() is None
         except (OSError,ValueError):
             migration_window = False
-        outcome = tick(db, lambda name, progress: tasks.dispatch(name, progress, cache_lock=lock),
-                       on_claim=report, migration_window=migration_window)
-        if outcome or not (REPORTS / "dauerbetrieb.html").exists():
+        slot_started=time.monotonic_ns()
+        timing_log={}
+        def measured_dispatch(name,progress):
+            state,result=tasks.dispatch(name,progress,cache_lock=lock)
+            if name==MIGRATION_WINDOW_JOB and "migration_timing" in result:
+                timing_log["migration_timing"]=result["migration_timing"]
+            return state,result
+        def measured_report(db):
+            started=time.monotonic_ns()
             report(db)
+            timing_log["claim_report_us"]=(time.monotonic_ns()-started)//1000
+        outcome = tick(db, measured_dispatch,on_claim=measured_report,migration_window=migration_window)
+        if outcome or not (REPORTS / "dauerbetrieb.html").exists():
+            started=time.monotonic_ns()
+            report(db)
+            timing_log["final_report_us"]=(time.monotonic_ns()-started)//1000
+        timing_log["slot_us"]=(time.monotonic_ns()-slot_started)//1000
     if outcome:
-        print(json.dumps({"job": outcome[0], "state": outcome[1]}, ensure_ascii=False))
+        print(json.dumps({"job": outcome[0], "state": outcome[1],
+                          **(timing_log if outcome[0]==MIGRATION_WINDOW_JOB else {})}, ensure_ascii=False))
     return 0
 
 
