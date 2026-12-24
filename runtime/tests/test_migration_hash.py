@@ -151,3 +151,79 @@ class MigrationHashTests(unittest.TestCase):
         p=self.remaining()
         for bad in (127,True,m.MAX_SLICE+1):
             with self.assertRaisesRegex(ValueError,"SLICE_BUDGET"):self.step(p,budget=bad)
+
+    def test_timing_records_integer_aggregates_and_exception(self):
+        ticks=iter([0,1000,4000,5000,10000,12000])
+        timer=m.PhaseTiming(clock_ns=lambda:next(ticks))
+        self.assertEqual(timer.call("block_read",lambda:7),7)
+        with self.assertRaisesRegex(ValueError,"fixture"):
+            def fail():raise ValueError("fixture")
+            timer.call("block_read",fail)
+        got=timer.snapshot()
+        self.assertEqual(got["phases"],{"block_read":{"calls":2,"total_us":8,"max_us":5}})
+        self.assertEqual(got["wall_us"],12)
+        self.assertEqual(got["committed_bytes"],0)
+
+    def test_timing_records_only_successfully_committed_blocks(self):
+        self.add("fixture-content",bytes(range(200)))
+        timer=m.PhaseTiming()
+        state,p=self.step(self.remaining(),timing=timer)
+        self.assertEqual(state,"CONTINUE")
+        got=timer.snapshot()
+        self.assertEqual((got["read_bytes"],got["committed_bytes"],got["committed_blocks"]),(128,128,2))
+        self.assertEqual(got["phases"]["block_read"]["calls"],2)
+        self.assertEqual(got["budget_bytes"],128)
+        self.assertEqual(got["phases"]["block_commit"]["calls"],2)
+        self.assertNotIn(str(self.root),json.dumps(got))
+        timer=m.PhaseTiming()
+        state,p=self.step(p,timing=timer)
+        self.assertEqual((state,p["block_manifest_files"]),("WAIT_PROOF",1))
+        self.assertEqual(timer.snapshot()["committed_bytes"],72)
+
+    def test_timing_does_not_count_failed_save_as_committed(self):
+        self.add("fixture-content",bytes(range(200)))
+        timer=m.PhaseTiming()
+        with patch.object(m,"save",side_effect=OSError("fixture")):
+            state,p=self.step(self.remaining(),timing=timer)
+        got=timer.snapshot()
+        self.assertEqual((got["read_bytes"],got["committed_bytes"],got["committed_blocks"]),(64,0,0))
+        self.assertEqual(got["phases"]["block_commit"]["calls"],1)
+        self.assertEqual(p["blocked"],1)
+
+    def test_timing_does_not_count_failed_read_as_success(self):
+        self.add("fixture-content",bytes(range(200)))
+        timer=m.PhaseTiming()
+        with patch.object(m,"read_block",side_effect=TimeoutError()):
+            state,p=self.step(self.remaining(),timing=timer)
+        self.assertEqual((state,p["cursor"]),("WAIT_RESOURCES",0))
+        got=timer.snapshot()
+        self.assertEqual((got["read_bytes"],got["committed_bytes"],got["committed_blocks"]),(0,0,0))
+        self.assertEqual(got["phases"]["block_read"]["calls"],1)
+
+    def test_timing_whole_file_and_cache(self):
+        self.add("small",b"abc")
+        timer=m.PhaseTiming()
+        state,p=self.step(self.remaining(),timing=timer)
+        self.assertEqual((timer.read_bytes,timer.committed_bytes,timer.committed_blocks),(3,3,0))
+        timer=m.PhaseTiming()
+        state,p=self.step(self.remaining(),timing=timer)
+        self.assertEqual((timer.read_bytes,timer.committed_bytes,timer.committed_blocks),(0,0,0))
+        self.assertNotIn("whole_read",timer.snapshot()["phases"])
+
+    def test_dispatch_timing_on_owner_denial(self):
+        state,p=tasks.dispatch("migration-hash/WD30_RO",{"migration_timing":{"stale":True}},cache_lock=None)
+        self.assertEqual((state,p["reason"]),("WAIT_RESOURCES","OWNER_LOCK_REQUIRED"))
+        timing=p["migration_timing"]
+        self.assertEqual(set(timing["phases"]),{"owner_lock"})
+        self.assertEqual(timing["read_bytes"],0)
+        self.assertEqual(timing["budget_bytes"],0)
+        self.assertNotIn("stale",timing)
+
+    def test_dispatch_timing_keeps_short_circuit(self):
+        import duplicate_review_cycle7 as h
+        import jodata_workload_guard as g
+        with patch.object(h,"held_lock",return_value=True),patch.object(g,"reason",return_value=None),patch.object(tasks,"background_load_reason",return_value=None),patch.object(h,"io_reason",return_value="IO_PRESSURE"),patch.object(h,"health_ok") as health,patch.object(tasks,"mounted") as mounted,patch.object(tasks,"catalog") as catalog:
+            state,p=tasks.dispatch("migration-hash/WD30_RO",{"cursor":9},cache_lock=object())
+            self.assertEqual((state,p["reason"],p["cursor"]),("WAIT_RESOURCES","IO_PRESSURE",9))
+            self.assertEqual(set(p["migration_timing"]["phases"]),{"owner_lock","workload_guard","load_guard","io_guard"})
+            for mock in (health,mounted,catalog):mock.assert_not_called()
