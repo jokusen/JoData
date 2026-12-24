@@ -188,7 +188,7 @@ class MigrationHashTests(unittest.TestCase):
         got=timer.snapshot()
         self.assertEqual((got["read_bytes"],got["committed_bytes"],got["committed_blocks"]),(64,0,0))
         self.assertEqual(got["phases"]["block_commit"]["calls"],1)
-        self.assertEqual(p["blocked"],1)
+        self.assertEqual((state,p["reason"],p["cursor"],p["blocked"]),("WAIT_RESOURCES","CHECKPOINT_WRITE_FAILED",0,0))
 
     def test_timing_does_not_count_failed_read_as_success(self):
         self.add("fixture-content",bytes(range(200)))
@@ -227,3 +227,126 @@ class MigrationHashTests(unittest.TestCase):
             self.assertEqual((state,p["reason"],p["cursor"]),("WAIT_RESOURCES","IO_PRESSURE",9))
             self.assertEqual(set(p["migration_timing"]["phases"]),{"owner_lock","workload_guard","load_guard","io_guard"})
             for mock in (health,mounted,catalog):mock.assert_not_called()
+
+    def test_reboot_archives_previous_and_requires_fresh_reads(self):
+        path=self.add("large",bytes(range(200)))
+        _,p=self.step(self.remaining())
+        old=self.db.execute("SELECT * FROM migration_block_evidence").fetchone()
+        self.assertIsNone(old[3])
+        self.assertEqual(len(json.loads(old[2])),2)
+        state,p=self.step(p,epoch="boot-2")
+        self.assertEqual(p["phase"],"remaining")
+        timer=m.PhaseTiming()
+        state,p=self.step(p,epoch="boot-2",timing=timer)
+        self.assertEqual(timer.committed_bytes,128)
+        self.assertEqual(self.db.execute("SELECT * FROM migration_previous_evidence").fetchone(),old)
+        self.assertEqual(json.loads(self.db.execute("SELECT binding FROM migration_block_evidence").fetchone()[0])["epoch"],"boot-2")
+        state,p=self.step(p,epoch="boot-2")
+        self.assertEqual((state,p["block_manifest_files"]),("WAIT_PROOF",1))
+        self.assertEqual(self.db.execute("SELECT * FROM migration_previous_evidence").fetchone(),old)
+
+    def test_archive_and_replacement_are_atomic(self):
+        path=self.add("large",bytes(range(200)))
+        _,p=self.step(self.remaining())
+        old=self.db.execute("SELECT * FROM migration_block_evidence").fetchone()
+        info=m.space.current_record(self.db,str(path),str(self.root),200,path.stat().st_mtime_ns,self.dev)
+        self.db.execute("""CREATE TRIGGER reject_update BEFORE UPDATE ON migration_block_evidence
+            BEGIN SELECT RAISE(ABORT,'fixture interrupted commit'); END""")
+        self.db.commit()
+        with self.assertRaises(sqlite3.IntegrityError):
+            m.save(self.db,info,m.binding(info,"boot-2","fixture-uuid"),["a"*64])
+        self.assertEqual(self.db.execute("SELECT * FROM migration_block_evidence").fetchone(),old)
+        self.assertEqual(self.db.execute("SELECT count(*) FROM migration_previous_evidence").fetchone()[0],0)
+
+    def test_corrupt_previous_checkpoint_is_not_silently_overwritten(self):
+        path=self.add("large",bytes(range(200)))
+        _,p=self.step(self.remaining())
+        self.db.execute("UPDATE migration_block_evidence SET checkpoint_sha256=?",("f"*64,))
+        self.db.commit()
+        old=self.db.execute("SELECT * FROM migration_block_evidence").fetchone()
+        _,p=self.step(p,epoch="boot-2")
+        _,p=self.step(p,epoch="boot-2")
+        self.assertEqual(p["blocked"],1)
+        self.assertEqual(self.db.execute("SELECT * FROM migration_block_evidence").fetchone(),old)
+        self.assertEqual(self.db.execute("SELECT count(*) FROM migration_previous_evidence").fetchone()[0],0)
+
+    def test_transient_block_read_failure_retries_without_advancing(self):
+        self.add("large",bytes(range(200)))
+        p=self.remaining()
+        with patch.object(m,"read_block",side_effect=OSError("fixture")):
+            state,p=self.step(p)
+        self.assertEqual((state,p["reason"],p["cursor"],p["blocked"]),("WAIT_RESOURCES","SOURCE_READ_RETRY",0,0))
+        self.assertEqual(p["read_retry"]["attempts"],1)
+        state,p=self.step(p)
+        state,p=self.step(p)
+        self.assertEqual((state,p["block_manifest_files"],p["blocked"]),("WAIT_PROOF",1,0))
+        self.assertNotIn("read_retry",p)
+
+    def test_persistent_source_read_error_does_not_starve_other_file(self):
+        self.add("bad",bytes(range(200)))
+        self.add("good",b"good")
+        p=self.remaining()
+        with patch.object(m,"read_block",side_effect=OSError("fixture")):
+            for i in range(2):
+                state,p=self.step(p)
+                self.assertEqual((state,p["read_retry"]["attempts"]),("WAIT_RESOURCES",i+1))
+            state,p=self.step(p)
+        self.assertEqual((state,p["blocked"],p["source_read_failed"],p["whole_sha_files"]),("WAIT_PROOF",1,1,1))
+        self.assertFalse(p["full_backup_verified"])
+
+    def test_whole_file_read_error_retries(self):
+        self.add("small",b"abc")
+        p=self.remaining()
+        with patch.object(m.space,"full_digest",side_effect=OSError("fixture")):
+            state,p=self.step(p)
+        self.assertEqual((state,p["cursor"],p["reason"]),("WAIT_RESOURCES",0,"SOURCE_READ_RETRY"))
+        state,p=self.step(p)
+        self.assertEqual((state,p["whole_sha_files"]),("WAIT_PROOF",1))
+
+    def test_reboot_invalidates_retry_counter(self):
+        self.add("large",bytes(range(200)))
+        p=self.remaining()
+        with patch.object(m,"read_block",side_effect=OSError("fixture")):
+            _,p=self.step(p)
+            _,p=self.step(p)
+            _,p=self.step(p,epoch="boot-2")
+            state,p=self.step(p,epoch="boot-2")
+        self.assertEqual((state,p["read_retry"]["attempts"],p["blocked"]),("WAIT_RESOURCES",1,0))
+
+    def test_committed_prefix_survives_read_error_and_recovery(self):
+        path=self.add("large",bytes(range(200)))
+        p=self.remaining()
+        original=m.read_block
+        info=m.space.current_record(self.db,str(path),str(self.root),200,path.stat().st_mtime_ns,self.dev)
+        first=original(info,0,time.monotonic()+5)
+        with patch.object(m,"read_block",side_effect=[first,OSError("fixture")]):
+            state,p=self.step(p)
+        self.assertEqual((state,p["reason"],p["cursor"]),("WAIT_RESOURCES","SOURCE_READ_RETRY",0))
+        got=self.db.execute("SELECT blocks FROM migration_block_evidence").fetchone()[0]
+        self.assertEqual(json.loads(got),[first])
+        with patch.object(m,"read_block",wraps=original) as reads:
+            state,p=self.step(p,budget=256)
+        self.assertEqual([x.args[1] for x in reads.call_args_list],[1,2,3])
+        self.assertEqual((state,p["block_manifest_files"],p["blocked"]),("WAIT_PROOF",1,0))
+
+    def test_disk_backed_catalog_preserves_both_receipts_after_reopen(self):
+        path=self.add("large",bytes(range(100)))
+        info=m.space.current_record(self.db,str(path),str(self.root),100,path.stat().st_mtime_ns,self.dev)
+        a=m.binding(info,"boot-1","fixture-uuid")
+        b=m.binding(info,"boot-2","fixture-uuid")
+        hashes=[hashlib.sha256(bytes(range(100))[i:i+64]).hexdigest() for i in (0,64)]
+        dbpath=self.root/"fixture-catalog.sqlite"
+        c=sqlite3.connect(dbpath)
+        try:
+            m.setup(c)
+            m.save(c,info,a,hashes)
+            old=c.execute("SELECT * FROM migration_block_evidence").fetchone()
+            m.save(c,info,b,hashes[:1])
+        finally:c.close()
+        c=sqlite3.connect(dbpath)
+        try:
+            self.assertEqual(c.execute("PRAGMA quick_check").fetchone()[0],"ok")
+            self.assertEqual(c.execute("SELECT * FROM migration_previous_evidence").fetchone(),old)
+            self.assertEqual(m.load(c,info,a),([],None))
+            self.assertEqual(m.load(c,info,b),(hashes[:1],None))
+        finally:c.close()
