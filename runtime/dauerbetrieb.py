@@ -219,27 +219,58 @@ def recover(db, now):
 MIGRATION_WINDOW_JOB = "migration-hash/WD30_RO"
 
 
-def migration_window_candidate(db, now):
-    """Offer one low-load opportunity per three claims, not a second queue."""
+def productive_io_pause(progress):
+    """Scheduling hint only: a fresh, successful block commit before IO pause."""
+    if not isinstance(progress,dict) or progress.get("reason")!="IO_PRESSURE":
+        return False
+    t=progress.get("migration_timing")
+    if not isinstance(t,dict) or type(t.get("version")) is not int or t["version"]!=1:
+        return False
+    budget,read,committed,blocks=(t.get(k) for k in
+        ("budget_bytes","read_bytes","committed_bytes","committed_blocks"))
+    return (all(type(v) is int for v in (budget,read,committed,blocks))
+            and budget in (128*1024**2,256*1024**2,512*1024**2)
+            and 0<blocks<=32 and 0<committed<=read<=budget
+            and committed<=blocks*16*1024**2)
+
+
+def migration_window_candidate(db, now, *, competing=True):
+    """Prefer a productive IO-paused migration without excluding aged work."""
     attempts = db.execute("SELECT coalesce(sum(attempts),0) FROM jobs").fetchone()[0]
-    if attempts % 3:
-        return None
     job = db.execute("SELECT * FROM jobs WHERE name=?", (MIGRATION_WINDOW_JOB,)).fetchone()
     if not job or job["group_name"] != "analyse" or job["priority"] != 2:
         return None
     if job["state"] not in {"READY","CONTINUE","WAIT_RESOURCES"}:
         return None
+    try:
+        previous=json.loads(job["progress"])
+    except (ValueError,TypeError):
+        return None
+    # A productive pause can be reconsidered after one ordinary timer
+    # interval, only with the full existing resource admission open.
+    # With competing nonzero work, a real ordinary claim must intervene;
+    # priority-zero safety jobs alone cannot satisfy that fairness rule.
+    if (job["state"]=="WAIT_RESOURCES" and job["last_finished"] is not None
+            and job["last_finished"]<=now-20 and productive_io_pause(previous)):
+        if not competing:
+            return job
+        if attempts%2:
+            return None
+        if job["last_started"] is None:
+            return None
+        ordinary=db.execute("""SELECT 1 FROM jobs WHERE name!=? AND priority!=0
+                    AND last_started>? LIMIT 1""",(MIGRATION_WINDOW_JOB,job["last_started"])).fetchone()
+        return job if ordinary else None
+    # Keep the original one-in-three preference and one-minute minimum
+    # for all other cases, including zero-progress IO pauses.
+    if attempts%3:
+        return None
     if job["due"] <= now:
         return job
-    # Only the existing IO-pressure pause may be reconsidered early.
-    # No change to proof, health, media, retry or approval waits.
-    if job["state"] == "WAIT_RESOURCES" and job["last_finished"] is not None and job["last_finished"] <= now-60:
-        try:
-            previous = json.loads(job["progress"])
-        except (ValueError,TypeError):
-            return None
-        if isinstance(previous,dict) and previous.get("reason") == "IO_PRESSURE":
-            return job
+    if (job["state"]=="WAIT_RESOURCES" and job["last_finished"] is not None
+            and job["last_finished"]<=now-60
+            and isinstance(previous,dict) and previous.get("reason")=="IO_PRESSURE"):
+        return job
     return None
 
 
@@ -250,7 +281,7 @@ def claim(db, now, *, migration_window=False):
             ORDER BY CASE WHEN priority=0 THEN 0 ELSE 1 END, (priority * 45 + due), due, name LIMIT 1
         """, (now,)).fetchone()
         if migration_window and (job is None or job["priority"] != 0):
-            preferred = migration_window_candidate(db,now)
+            preferred = migration_window_candidate(db,now,competing=job is not None and job["name"]!=MIGRATION_WINDOW_JOB)
             if preferred is not None:
                 job = preferred
         if job:

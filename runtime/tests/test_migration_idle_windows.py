@@ -84,3 +84,70 @@ class IdleWindowTests(unittest.TestCase):
         got=json.loads(self.row()["progress"])
         self.assertEqual(got["cursor"],7)
         self.assertNotIn("migration_timing",got)
+
+    def productive(self,elapsed=20,**changes):
+        self.postpone("WAIT_RESOURCES","IO_PRESSURE",elapsed)
+        timing=dict(version=1,budget_bytes=128*1024**2,read_bytes=16*1024**2,
+                    committed_bytes=16*1024**2,committed_blocks=1)
+        timing.update(changes)
+        with self.db:
+            self.db.execute("update jobs set progress=?,last_started=? where name=?",
+                            (json.dumps({"reason":"IO_PRESSURE","migration_timing":timing}),
+                             self.now-elapsed-2,self.name))
+
+    def test_productive_resume_with_intervening_ordinary_claim(self):
+        self.productive()
+        with self.db:self.db.execute("update jobs set last_started=?,attempts=2 where name='old'",(self.now-1,))
+        self.assertEqual(self.choose(),self.name)
+
+    def test_productive_no_competition_does_not_depend_on_parity(self):
+        self.productive()
+        with self.db:self.db.execute("update jobs set due=?,attempts=1 where name='old'",(self.now+100,))
+        self.assertEqual(self.choose(),self.name)
+
+    def test_productive_waits_at_least_one_timer_interval(self):
+        self.productive(19)
+        self.assertIsNone(d.migration_window_candidate(self.db,self.now,competing=False))
+
+    def test_productive_does_not_displace_consecutive_ordinary_work(self):
+        self.productive()
+        self.assertEqual(self.choose(),"old")
+
+    def test_productive_safety_claim_does_not_satisfy_fairness(self):
+        self.productive()
+        d.register(self.db,{"safety":("nvme",0,300,0)},self.now)
+        with self.db:self.db.execute("update jobs set last_started=?,attempts=2,due=? where name='safety'",(self.now-1,self.now+100))
+        self.assertEqual(self.choose(),"old")
+
+    def test_productive_safety_priority_remains_absolute(self):
+        self.productive()
+        with self.db:self.db.execute("update jobs set last_started=?,attempts=2 where name='old'",(self.now-1,))
+        d.register(self.db,{"safety":("nvme",0,300,0)},self.now)
+        self.assertEqual(self.choose(),"safety")
+
+    def test_productive_disabled_window_no_early_resume(self):
+        self.productive()
+        with self.db:self.db.execute("update jobs set last_started=?,attempts=2 where name='old'",(self.now-1,))
+        self.assertEqual(self.choose(False),"old")
+
+    def test_malformed_or_zero_progress_uses_original_wait(self):
+        for change in (dict(committed_bytes=0),dict(committed_blocks=True),dict(version=True),
+                       dict(read_bytes=0),dict(budget_bytes=123),dict(committed_blocks=33),
+                       dict(committed_bytes=32*1024**2,read_bytes=32*1024**2)):
+            self.productive(20,**change)
+            self.assertIsNone(d.migration_window_candidate(self.db,self.now,competing=False))
+        self.productive(60,committed_bytes=0)
+        self.assertEqual(d.migration_window_candidate(self.db,self.now)["name"],self.name)
+
+    def test_productive_other_reasons_not_advanced(self):
+        self.productive()
+        p=json.loads(self.row()["progress"])
+        for reason in ("HEALTH","IO_PRESSURE_UNKNOWN","SLICE_TIME","OWNER_LOCK_REQUIRED"):
+            p["reason"]=reason
+            with self.db:self.db.execute("update jobs set progress=? where name=?",(json.dumps(p),self.name))
+            self.assertIsNone(d.migration_window_candidate(self.db,self.now,competing=False))
+
+    def test_productive_odd_claim_count_yields_to_ordinary(self):
+        self.productive()
+        with self.db:self.db.execute("update jobs set last_started=?,attempts=1 where name='old'",(self.now-1,))
+        self.assertEqual(self.choose(),"old")
