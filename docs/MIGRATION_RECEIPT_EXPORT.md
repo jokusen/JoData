@@ -14,3 +14,26 @@ download/decrypt verification. Existing capacity and key custody requirements
 remain; no new scheduler, credentials, or automatic import. Production
 automation needs an explicitly enrolled encryption recipient with separately
 held recovery key, or the existing locally confirmed passphrase procedure.
+
+## Public-key preparation
+
+The portable sealing helper uses GnuPG with a temporary public-only keyring,
+an exact enrolled primary and encryption-key fingerprint, and a pinned hash
+of the armored public certificate. No secret-key import, key generation,
+passphrase storage, live upload or scheduler registration is implemented here.
+Enrollment must independently prove recovery on a separate owner-controlled
+machine before the local policy may assert offline key custody. This boolean
+is a caller contract, not evidence on its own. Never create production
+private keys on the backup host. Expired/revoked/ambiguous keys fail closed.
+Use the existing approved cloud scratch and Drive transport for the eventual
+integration; do not bypass admission or repeat an uncertain upload.
+Ciphertext readback is not a successful decryption. Keep the two statuses
+separate and periodically verify actual recovery with the offline key.
+No automatic import to the live catalog, no data operation authority.
+
+A deterministic generation identifier binds the exact table content, source
+commit and pinned encryption certificate while excluding capture time.
+It supports future immutable-transfer reconciliation and avoids naming a
+new generation merely because the same snapshot was captured again.
+It is not proof of an existing remote object; verify the remote identity
+and ciphertext independently before accepting or skipping any transfer.
