@@ -1,6 +1,6 @@
 """Local JoData job adapters. Each tick performs one bounded batch."""
 
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, ExitStack
 import fcntl
 import hashlib
 import json
@@ -58,6 +58,7 @@ SPECS = {
     "dubletten-planung": ("analyse", 4, 3600, 140),
     "medien-foto-pruefung": ("analyse", 5, 86400, 180),
     "medien-audio-pruefung": ("analyse", 5, 86400, 240),
+    "migration-hash/WD30_RO": ("analyse", 2, 86400, 300),
     "dubletten-pruefung": ("analyse", 2, 3600, 0),
     "dubletten-ausfuehrung": ("none", 3, 300, 0),
     "migration-ausfuehrung": ("none", 3, 900, 0),
@@ -229,7 +230,14 @@ def large_cross_disk_candidates(db, roots):
     """, (64*1024**2, GIB, *roots)).fetchall()
 
 
-def hash_slice(db, role, medium, progress):
+def analysis_pressure_reason():
+    # Use the same host-wide PSI admission rule as migration and media review.
+    # No new threshold, no special permission for older readers.
+    from duplicate_review_cycle7 import io_reason
+    return background_load_reason() or io_reason()
+
+
+def hash_slice(db, role, medium, progress, *, ready=analysis_pressure_reason):
     roots = roots_for(db, role, medium[0], medium[2])
     if not roots:
         return "WAIT_PROOF", progress
@@ -245,6 +253,9 @@ def hash_slice(db, role, medium, progress):
     priority_rows = [] if cursor else large_cross_disk_candidates(db, roots)
     work = [(True, row) for row in priority_rows] + [(False, row) for row in rows]
     for priority, (rid, path, root, device, size, mtime) in work:
+        why=ready()
+        if why:
+            return "WAIT_RESOURCES", {"cursor": cursor, **stats, "reason": why}
         if priority and remaining - size < GIB:
             continue
         if time.monotonic() >= deadline:
@@ -263,6 +274,9 @@ def hash_slice(db, role, medium, progress):
                     break
                 if mounted(role) != medium:
                     return "WAIT_MEDIA", {"cursor": cursor, **stats}
+                why=ready()
+                if why:
+                    return "WAIT_RESOURCES", {"cursor": cursor, **stats, "reason": why}
                 remaining -= size
                 try:
                     digest = space_optimizer.full_digest(info, deadline, max_size=max_size)
@@ -292,7 +306,7 @@ def setup_content(db):
     db.commit()
 
 
-def inspect_slice(db, role, medium, progress):
+def inspect_slice(db, role, medium, progress, *, ready=analysis_pressure_reason):
     roots = roots_for(db, role, medium[0], medium[2])
     if not roots:
         return "WAIT_PROOF", progress
@@ -303,6 +317,9 @@ def inspect_slice(db, role, medium, progress):
     deadline = time.monotonic() + 27
     rows = catalog_rows(db, roots, cursor, 200)
     for rid, path, root, device, size, mtime in rows:
+        why=ready()
+        if why:
+            return "WAIT_RESOURCES", {"cursor": cursor, **stats, "reason": why}
         available = deadline - time.monotonic()
         if available < 3:
             break
@@ -324,6 +341,9 @@ def inspect_slice(db, role, medium, progress):
                 if old and old[:5] == fingerprint and (old[5] == "OK" or old[6] > time.time()):
                     stats["cached"] += 1
                 else:
+                    why=ready()
+                    if why:
+                        return "WAIT_RESOURCES", {"cursor": cursor, **stats, "reason": why}
                     try:
                         result = topic_catalog.inspect_file(
                             kind, (path, root, device, size, mtime),
@@ -727,6 +747,45 @@ def background_load_reason():
     return None
 
 
+def migration_dispatch(progress,cache_lock):
+    import migration_hash as mh
+    import duplicate_review_cycle7 as health
+    import jodata_workload_guard as guard
+    timing=mh.PhaseTiming()
+    def execute():
+        role="WD30_RO"
+        if not timing.call("owner_lock",health.held_lock,cache_lock,autopilot.REPORTS):
+            return "WAIT_RESOURCES",{**progress,"reason":"OWNER_LOCK_REQUIRED"}
+        def ready():
+            return (timing.call("workload_guard",guard.reason) or timing.call("load_guard",background_load_reason) or timing.call("io_guard",health.io_reason)
+                    or (None if timing.call("health_guard",health.health_ok,{role},passive_host_health) else "HEALTH"))
+        why=ready()
+        if why:return "WAIT_RESOURCES",{**progress,"reason":why}
+        medium=timing.call("media_identity",mounted,role)
+        if not medium:return "WAIT_MEDIA",{**progress,"reason":"MEDIA_UNCONFIRMED"}
+        def mount_epoch():
+            boot=Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+            row=subprocess.check_output(["findmnt","-rn","-M",str(medium[0]),"-o","ID,OPTIONS"],
+                                        text=True,timeout=4).strip().split()
+            if len(row)!=2 or not row[0].isdigit() or "ro" not in row[1].split(","):
+                raise ValueError("MIGRATION_READ_ONLY_MOUNT_REQUIRED")
+            return boot+":"+row[0]
+        epoch=timing.call("mount_epoch",mount_epoch)
+        def checked_mount(name):
+            found=timing.call("media_identity",mounted,name)
+            return found if found==medium and timing.call("mount_epoch",mount_epoch)==epoch else None
+        try:
+            budget=mh.adaptive_budget(timing.call("pressure_snapshot",Path("/proc/pressure/io").read_text))
+        except OSError:
+            budget=mh.SLICE
+        with ExitStack() as stack:
+            db=timing.call("catalog_open",stack.enter_context,catalog())
+            return mh.step(db,role,medium,progress,roots=timing.call("catalog_roots",roots_for,db,role,medium[0],medium[2]),
+                           mounted=checked_mount,ready=ready,epoch=epoch,budget=budget,timing=timing)
+    state,result=execute()
+    return state,{**result,"migration_timing":timing.snapshot()}
+
+
 def dispatch(name, progress, *, cache_lock=None):
     if name in {"medien-foto-pruefung", "medien-audio-pruefung"}:
         import media_review as media
@@ -735,6 +794,8 @@ def dispatch(name, progress, *, cache_lock=None):
                           reports=autopilot.REPORTS,mounted=mounted,host_health=passive_host_health,
                           load_reason=background_load_reason,workload_reason=guard.reason,
                           lock=cache_lock,catalog_path=autopilot.DATABASE)
+    if name == "migration-hash/WD30_RO":
+        return migration_dispatch(progress,cache_lock)
     if name == "projekt-transportcache":
         import project_backup_pack_cache as cache
         return cache.tick(project_backup_jobs, progress, cache_lock)
@@ -795,6 +856,12 @@ def dispatch(name, progress, *, cache_lock=None):
             raise
         return "DONE", {"last_success_utc": autopilot.stamp(),
                         "note": "Fachbericht enthält das Prüfergebnis; Durchlauf ist keine Sicherungsfreigabe"}
+    # Do not open the catalog or run legacy content readers while the
+    # established analysis admission gate is closed.
+    if name.startswith(("sha256/", "inhalt/")):
+        why=analysis_pressure_reason()
+        if why:
+            return "WAIT_RESOURCES", {**progress, "reason": why}
     with catalog() as db:
         if name == "migration-ausfuehrung":
             return genehmigte_kopie.run(db, autopilot.REPORTS, mounted, roots_for, progress)
@@ -812,7 +879,7 @@ def dispatch(name, progress, *, cache_lock=None):
         if operation == "inventur":
             return inventory(db, role, medium)
         if operation == "sha256":
-            return hash_slice(db, role, medium, progress)
+            return hash_slice(db, role, medium, progress, ready=analysis_pressure_reason)
         if operation == "inhalt":
-            return inspect_slice(db, role, medium, progress)
+            return inspect_slice(db, role, medium, progress, ready=analysis_pressure_reason)
     raise ValueError("unknown job")

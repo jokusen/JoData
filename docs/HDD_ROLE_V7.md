@@ -30,6 +30,14 @@ portable tests are not activation instructions or a grant.
 
 ## Remaining acceptance
 
+A permanent target must be an independently qualified internal storage
+device. The earlier temporary external staging layout is not a permanent
+target. Do not reuse its historical approval, identity, copy manifest or
+activation receipt for a different device. Before selecting a replacement,
+verify physical identity, health, capacity, independent source recovery,
+existing data ownership and operator-approved role. Existing hardware
+and data-operation gates remain mandatory.
+
 - Independent recovery on another host, including offline key verification.
 - Resolve previously observed physical USB resets.
 - Reconcile source and destination against a fresh frozen manifest.

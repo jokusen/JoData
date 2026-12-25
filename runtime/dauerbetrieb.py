@@ -216,12 +216,74 @@ def recover(db, now):
         """, (now,)).rowcount
 
 
-def claim(db, now):
+MIGRATION_WINDOW_JOB = "migration-hash/WD30_RO"
+
+
+def productive_io_pause(progress):
+    """Scheduling hint only: a fresh, successful block commit before IO pause."""
+    if not isinstance(progress,dict) or progress.get("reason")!="IO_PRESSURE":
+        return False
+    t=progress.get("migration_timing")
+    if not isinstance(t,dict) or type(t.get("version")) is not int or t["version"]!=1:
+        return False
+    budget,read,committed,blocks=(t.get(k) for k in
+        ("budget_bytes","read_bytes","committed_bytes","committed_blocks"))
+    return (all(type(v) is int for v in (budget,read,committed,blocks))
+            and budget in (128*1024**2,256*1024**2,512*1024**2)
+            and 0<blocks<=32 and 0<committed<=read<=budget
+            and committed<=blocks*16*1024**2)
+
+
+def migration_window_candidate(db, now, *, competing=True):
+    """Prefer a productive IO-paused migration without excluding aged work."""
+    attempts = db.execute("SELECT coalesce(sum(attempts),0) FROM jobs").fetchone()[0]
+    job = db.execute("SELECT * FROM jobs WHERE name=?", (MIGRATION_WINDOW_JOB,)).fetchone()
+    if not job or job["group_name"] != "analyse" or job["priority"] != 2:
+        return None
+    if job["state"] not in {"READY","CONTINUE","WAIT_RESOURCES"}:
+        return None
+    try:
+        previous=json.loads(job["progress"])
+    except (ValueError,TypeError):
+        return None
+    # A productive pause can be reconsidered after one ordinary timer
+    # interval, only with the full existing resource admission open.
+    # With competing nonzero work, a real ordinary claim must intervene;
+    # priority-zero safety jobs alone cannot satisfy that fairness rule.
+    if (job["state"]=="WAIT_RESOURCES" and job["last_finished"] is not None
+            and job["last_finished"]<=now-20 and productive_io_pause(previous)):
+        if not competing:
+            return job
+        if attempts%2:
+            return None
+        if job["last_started"] is None:
+            return None
+        ordinary=db.execute("""SELECT 1 FROM jobs WHERE name!=? AND priority!=0
+                    AND last_started>? LIMIT 1""",(MIGRATION_WINDOW_JOB,job["last_started"])).fetchone()
+        return job if ordinary else None
+    # Keep the original one-in-three preference and one-minute minimum
+    # for all other cases, including zero-progress IO pauses.
+    if attempts%3:
+        return None
+    if job["due"] <= now:
+        return job
+    if (job["state"]=="WAIT_RESOURCES" and job["last_finished"] is not None
+            and job["last_finished"]<=now-60
+            and isinstance(previous,dict) and previous.get("reason")=="IO_PRESSURE"):
+        return job
+    return None
+
+
+def claim(db, now, *, migration_window=False):
     with db:
         job = db.execute("""
             SELECT * FROM jobs WHERE due<=? AND state!='RUNNING'
             ORDER BY CASE WHEN priority=0 THEN 0 ELSE 1 END, (priority * 45 + due), due, name LIMIT 1
         """, (now,)).fetchone()
+        if migration_window and (job is None or job["priority"] != 0):
+            preferred = migration_window_candidate(db,now,competing=job is not None and job["name"]!=MIGRATION_WINDOW_JOB)
+            if preferred is not None:
+                job = preferred
         if job:
             db.execute("""
                 UPDATE jobs SET state='RUNNING',attempts=attempts+1,last_started=? WHERE name=?
@@ -231,7 +293,8 @@ def claim(db, now):
 
 def work_metrics(job, state, progress):
     operation = job["name"].split("/", 1)[0]
-    if state not in {"DONE", "CONTINUE"}:
+    if state not in {"DONE", "CONTINUE"} and not (
+            state == "WAIT_RESOURCES" and operation in {"sha256", "inhalt"} and progress.get("cursor",0)>0):
         return {}
     if operation == "inventur":
         return {"inventoried": progress.get("new_metadata_entries", progress.get("indexed", 0))}
@@ -263,11 +326,11 @@ def capacity_wait_backoff(job, state, progress, delay):
     count = 1
     if job["state"] == "WAIT_RESOURCES" and prior.get("reason") == CAPACITY_WAIT_REASON:
         previous = prior.get("capacity_wait_streak", 1)
-        if type(previous) is not int or not 1 <= previous <= 3:
+        if type(previous) is not int or not 1 <= previous <= 4:
             previous = 1
-        count = min(3, previous + 1)
+        count = min(4, previous + 1)
     progress["capacity_wait_streak"] = count
-    return (300, 900, 1800)[count-1], progress
+    return (300, 900, 1800, 3600)[count-1], progress
 
 def finish(db, job, state, progress, now):
     if state not in STATES:
@@ -348,14 +411,16 @@ th,td{border-bottom:1px solid #a4aeb7;padding:.42rem;text-align:left;vertical-al
     autopilot.atomic_private(reports / "dauerbetrieb.html", page + "".join(rows) + "</tbody></table></html>\n")
 
 
-def tick(db, dispatch, now=time.time, *, on_claim=None):
+def tick(db, dispatch, now=time.time, *, on_claim=None, migration_window=False):
     recover(db, int(now()))
-    job = claim(db, int(now()))
+    job = claim(db, int(now()), migration_window=migration_window)
     if not job:
         return None
     if on_claim:
         on_claim(db)
     progress = json.loads(job["progress"])
+    if job["name"]==MIGRATION_WINDOW_JOB:
+        progress.pop("migration_timing",None)
     try:
         state, progress = dispatch(job["name"], progress)
         if state not in STATES:
@@ -456,11 +521,30 @@ def run_locked(args, parser, lock):
         return 0
     with closing(connect()) as db:
         register(db, tasks.SPECS, int(time.time()))
-        outcome = tick(db, lambda name, progress: tasks.dispatch(name, progress, cache_lock=lock), on_claim=report)
-        if outcome or not (REPORTS / "dauerbetrieb.html").exists():
+        try:
+            migration_window = tasks.analysis_pressure_reason() is None
+        except (OSError,ValueError):
+            migration_window = False
+        slot_started=time.monotonic_ns()
+        timing_log={}
+        def measured_dispatch(name,progress):
+            state,result=tasks.dispatch(name,progress,cache_lock=lock)
+            if name==MIGRATION_WINDOW_JOB and "migration_timing" in result:
+                timing_log["migration_timing"]=result["migration_timing"]
+            return state,result
+        def measured_report(db):
+            started=time.monotonic_ns()
             report(db)
+            timing_log["claim_report_us"]=(time.monotonic_ns()-started)//1000
+        outcome = tick(db, measured_dispatch,on_claim=measured_report,migration_window=migration_window)
+        if outcome or not (REPORTS / "dauerbetrieb.html").exists():
+            started=time.monotonic_ns()
+            report(db)
+            timing_log["final_report_us"]=(time.monotonic_ns()-started)//1000
+        timing_log["slot_us"]=(time.monotonic_ns()-slot_started)//1000
     if outcome:
-        print(json.dumps({"job": outcome[0], "state": outcome[1]}, ensure_ascii=False))
+        print(json.dumps({"job": outcome[0], "state": outcome[1],
+                          **(timing_log if outcome[0]==MIGRATION_WINDOW_JOB else {})}, ensure_ascii=False))
     return 0
 
 
