@@ -12,7 +12,7 @@ import project_backup_jobs as jobs
 import project_backup_store as cas
 
 
-def run(source,target,progress,seconds=65):
+def run(source,target,progress,seconds=65,*,max_snapshot_bytes=None):
     source=cas._physical(Path(source));target=cas._private_dir(target)
     deadline=time.monotonic()+seconds
     def bounded():
@@ -22,8 +22,19 @@ def run(source,target,progress,seconds=65):
         try:
             with temp.open('xb') as f:os.chmod(temp,0o600)
             with closing(sqlite3.connect(source.as_uri()+'?mode=ro',uri=True,timeout=2)) as src:
+                if max_snapshot_bytes is not None and src.execute('PRAGMA journal_mode').fetchone()[0].lower() == 'wal':
+                    raise ValueError('V6_LARGE_WAL_HOST_ADMISSION_REQUIRED')
+                page_size = src.execute('PRAGMA page_size').fetchone()[0]
+                def check_growth(status, remaining, total):
+                    bounded()
+                    if max_snapshot_bytes is not None and total*page_size > max_snapshot_bytes:
+                        raise ValueError('SQLite snapshot grew past admitted size')
                 with closing(sqlite3.connect(temp)) as dst:
-                    src.backup(dst,pages=4096,progress=lambda *args:bounded(),sleep=0.01)
+                    src.backup(dst,pages=4096 if max_snapshot_bytes is None else 128,progress=check_growth,sleep=0.01)
+                if max_snapshot_bytes is not None and src.execute('PRAGMA journal_mode').fetchone()[0].lower() == 'wal':
+                    raise ValueError('V6_LARGE_WAL_HOST_ADMISSION_REQUIRED')
+            if max_snapshot_bytes is not None and temp.stat().st_size > max_snapshot_bytes:
+                raise ValueError('SQLite snapshot exceeded admitted size')
             if (source.stat().st_dev,source.stat().st_ino)!=(initial.st_dev,initial.st_ino):raise ValueError('database identity changed')
             sha=jobs.digest(temp,deadline);final=target/(sha+'.sqlite3')
             if final.exists():
@@ -42,13 +53,17 @@ def run(source,target,progress,seconds=65):
             if db.execute('pragma quick_check').fetchall()!=[('ok',)]:raise ValueError('snapshot quick_check failed')
         if initial!=cas._identity(snapshot.stat()):raise ValueError('pending snapshot changed')
         return 'CONTINUE',{**progress,'phase':'restore','sqlite_check_mode':'quick_check'}
+    initial=cas._identity(snapshot.stat())
     with tempfile.TemporaryDirectory(prefix='restore-',dir=target) as tmp:
         restored=Path(tmp)/'database.sqlite3';observed=hashlib.sha256();size=0
         with snapshot.open('rb') as src,restored.open('xb') as dst:
             os.chmod(restored,0o600)
-            while chunk:=src.read(1024**2):bounded();observed.update(chunk);size+=len(chunk);dst.write(chunk)
+            while chunk:=src.read(1024**2):
+                bounded();size+=len(chunk)
+                if size>initial[2]:raise ValueError('snapshot grew past admitted size')
+                observed.update(chunk);dst.write(chunk)
             dst.flush();os.fsync(dst.fileno())
-        if observed.hexdigest()!=progress['sha256'] or size!=snapshot.stat().st_size:raise ValueError('pending export hash mismatch')
+        if observed.hexdigest()!=progress['sha256'] or size!=initial[2] or initial!=cas._identity(snapshot.stat()):raise ValueError('pending export hash mismatch')
         if jobs.digest(restored,deadline)!=progress['sha256']:raise ValueError('restored database hash mismatch')
         with closing(sqlite3.connect(restored.as_uri()+'?mode=ro',uri=True)) as db:db.execute('select count(*) from sqlite_schema').fetchall()
     return 'DONE',{**progress,'phase':'done','bytes':snapshot.stat().st_size,'integrity_verified':True,

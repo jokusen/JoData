@@ -204,6 +204,9 @@ def reclaim_one(store,reports,project,lock,*,probe=remote_probe,pack=None):
         return 0
     try:
         lock_ok(lock,reports)
+        import project_backup_role as role
+        if store == role.STORE:
+            role.require(store)
         root=physical(store/"packs"/project)
         if not root.is_dir():
             return 0
@@ -248,6 +251,8 @@ def reclaim_one(store,reports,project,lock,*,probe=remote_probe,pack=None):
             finally:os.close(jfd)
         record(".intent.json",dict(audit,state="INTENT"))
         need(approved(reports) and time.monotonic()<e["deadline"])
+        if store == role.STORE:
+            role.require(store)
         # Scope is one exact regular, single-link file in an already opened cache directory.
         fd=os.open(root,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW|os.O_CLOEXEC)
         try:

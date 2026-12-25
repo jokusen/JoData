@@ -23,13 +23,15 @@ def compress_object(source,objects,seconds=75):
     deadline=time.monotonic()+seconds
     temp=objects/('.compress-'+uuid.uuid4().hex)
     initial=source.stat()
-    original=hashlib.sha256()
+    original=hashlib.sha256();written=0
     try:
         with temp.open('xb') as target:
             os.chmod(temp,0o600)
             with gzip.GzipFile(fileobj=target,mode='wb',filename='',mtime=0,compresslevel=1) as output,source.open('rb') as stream:
                 while chunk:=stream.read(1024**2):
                     if time.monotonic()>deadline:raise TimeoutError('compression budget')
+                    written+=len(chunk)
+                    if written>initial.st_size:raise ValueError('export grew past admitted size')
                     original.update(chunk);output.write(chunk)
             target.flush();os.fsync(target.fileno())
         if cas._identity(initial)!=cas._identity(source.stat()):raise ValueError('verified export changed')
@@ -76,6 +78,9 @@ def database_object(index,progress):
                 elif cas._digest(obj)!=(sha,len(raw)):raise ValueError('compressed chunk corrupt')
                 chunks.append({'sha256':sha,'size':len(raw)})
     else:chunks=[{'sha256':result['sha256'],'size':result['size']}]
+    import project_backup_role as role
+    if jobs.STORE == role.STORE:
+        role.require(jobs.STORE)
     jobs.atomic(jobs.REPORTS/'projektsicherung'/f'compressed-database-{index}.json',
                 {**result,'chunks':chunks,'source_export_sha256':row['sha256'],'restore_verified':True})
     return 'DONE',{'compressed_bytes':result['size'],'restore_verified':True,'local_only':True}
@@ -181,6 +186,13 @@ def cloud_database_updates(store,reports,recipes):
 def publish(progress):
     reason=jobs.media_ready()
     if reason:return 'WAIT_RESOURCES',{'reason':reason}
+    import project_backup_role as role
+    hdd = jobs.STORE == role.STORE
+    if hdd:
+        import project_backup_budget as budget
+        cap = budget.admission(jobs.STORE, jobs.HOME, 96*1024**2)
+        if not cap['allowed']:
+            return budget.wait_result(progress, cap)
     entries=[];missing=[];recipes=[]
     reports=jobs.REPORTS/'projektsicherung'
     for kind,count in [('compressed-database',len(jobs.DATABASES)),('git',len(jobs.REPOS)),('power',3)]:
@@ -200,8 +212,16 @@ def publish(progress):
                                 'decompressed_sha256':row['original_sha256'],'decompressed_bytes':row['original_bytes']})
                 continue
             else:
-                source=Path(row['file']) if kind=='git' else jobs.STORE/'power'/str(index)/row['file']
+                if kind == 'git' and hdd:
+                    source = role.legacy_git(jobs.STORE, index, row)
+                else:
+                    source=Path(row['file']) if kind=='git' else jobs.STORE/'power'/str(index)/row['file']
+                if hdd and kind == 'power' and (not isinstance(row['file'], str)
+                        or row['file'] != row['sha256']+'.jsonl' or not re.fullmatch('[0-9a-f]{64}', row['sha256'])):
+                    raise ValueError('power receipt identity')
                 source=cas._physical(source);source.relative_to(jobs.STORE)
+                if hdd and source.stat().st_dev != jobs.STORE.stat().st_dev:
+                    raise ValueError('auxiliary store device')
                 sha,size=cas._digest(source)
                 if sha!=row['sha256']:raise ValueError('verified auxiliary artifact changed')
                 final=cas._private_dir(jobs.STORE/'objects')/sha
@@ -217,19 +237,24 @@ def publish(progress):
     existing=cas.list_manifests(jobs.STORE,PROJECT)
     unchanged=next((p for p in reversed(existing) if (lambda d:d['files']==entries and d['omissions']==data['omissions'] and d.get('database_restore_recipes',[])==recipes)(json.loads(p.read_text()))),None)
     path=unchanged or jobs.STORE/'manifests'/PROJECT/(str(time.time_ns())+'-'+data['generation']+'.json')
+    raw = cas._json_bytes(data)
+    if hdd and len(raw) > 32*1024**2:
+        return 'WAIT_RESOURCES', {**progress, 'reason': 'HDD_CONTROL_MANIFEST_LIMIT'}
     temporary=cas._private_dir(jobs.STORE/'staging')/('control-'+uuid.uuid4().hex+'.json')
     try:
-        cas._write(temporary,cas._json_bytes(data),immutable=True)
+        cas._write(temporary,raw,immutable=True)
         verified,cap=verify_control_sequential(jobs.STORE,temporary)
         if verified is None:
             import project_backup_budget as budget
             return budget.wait_result(progress,cap)
-        if not unchanged:cas._write(path,cas._json_bytes(data),immutable=True)
+        if not unchanged:cas._write(path,raw,immutable=True)
     finally:temporary.unlink(missing_ok=True)
     result={'project':PROJECT,'state':'DONE','files':len(entries),'restore_verified':verified['files'],
             'coverage':'PARTIAL' if missing else 'VERIFIED_ARTIFACTS_COMPLETE','missing':missing,
             'local_only':True,'updated_unix':time.time(),'manifest':str(path.relative_to(jobs.STORE)),
             'verification_mode':verified['verification_mode'],'block_files':verified['block_files'],
             **cloud_database_updates(jobs.STORE,reports,recipes)}
+    if hdd:
+        role.require(jobs.STORE)
     jobs.atomic(reports/'control.json',result)
     return 'DONE',result
