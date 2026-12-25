@@ -36,7 +36,12 @@ target. Do not reuse its historical approval, identity, copy manifest or
 activation receipt for a different device. Before selecting a replacement,
 verify physical identity, health, capacity, independent source recovery,
 existing data ownership and operator-approved role. Existing hardware
-and data-operation gates remain mandatory.
+and data-operation gates remain mandatory. The portable observer now
+requires a direct ATA partition on a non-hotplug SATA disk and a different
+physical system disk. USB, unknown transport and ambiguous parents fail
+closed. This is a conservative software admission, not proof of actual
+physical placement, health or write approval. Other internal transport
+classes need a separately qualified extension; none are silently accepted.
 
 - Independent recovery on another host, including offline key verification.
 - Resolve previously observed physical USB resets.

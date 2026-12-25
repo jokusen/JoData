@@ -79,3 +79,34 @@ class RoleTests(unittest.TestCase):
         new=stream.checkpoint(None,[1,2],row,1,{"stream_job":old},"c"*64)
         self.assertEqual(new["cursor"],0)
         self.assertEqual(new["binding"]["store_generation"],"c"*64)
+
+    def test_direct_internal_sata_admission(self):
+        props="DEVTYPE=partition\nID_BUS=ata\nID_ATA=1"
+        with patch.object(role,"command",side_effect=["sdc part 8:33","disk sata 0","/dev/nvme0n1p3","nvme0n1 part"]):
+            self.assertEqual(role.direct_sata_parent("/dev/sdc1","8:33",props),"/dev/sdc")
+
+    def test_external_or_hotplug_transport_rejected(self):
+        props="DEVTYPE=partition\nID_BUS=ata\nID_ATA=1"
+        for transport in ("disk usb 0","disk sata 1","disk 0","disk sas 0","disk sata 0\ndisk sata 0"):
+            with self.subTest(transport=transport),patch.object(role,"command",side_effect=["sdc part 8:33",transport]):
+                with self.assertRaisesRegex(ValueError,"ROLE_INTERNAL_SATA_REQUIRED"):
+                    role.direct_sata_parent("/dev/sdc1","8:33",props)
+
+    def test_usb_properties_denied_before_disk_query(self):
+        with patch.object(role,"command") as cmd:
+            with self.assertRaisesRegex(ValueError,"ROLE_INTERNAL_ATA"):
+                role.direct_sata_parent("/dev/sdc1","8:33","DEVTYPE=partition\nID_BUS=usb\nID_ATA=1")
+            cmd.assert_not_called()
+
+    def test_same_physical_disk_as_system_rejected(self):
+        props="DEVTYPE=partition\nID_BUS=ata\nID_ATA=1"
+        with patch.object(role,"command",side_effect=["sdc part 8:33","disk sata 0","/dev/sdc2","sdc part"]):
+            with self.assertRaisesRegex(ValueError,"ROLE_PHYSICAL_SOURCE_SEPARATION"):
+                role.direct_sata_parent("/dev/sdc1","8:33",props)
+
+    def test_ambiguous_or_wrong_parent_rejected(self):
+        props="DEVTYPE=partition\nID_BUS=ata\nID_ATA=1"
+        for row in ("sdc part 8:34","sdd part 8:33","sdc disk 8:33","sdc part 8:33\nsdc part 8:33"):
+            with self.subTest(row=row),patch.object(role,"command",return_value=row):
+                with self.assertRaisesRegex(ValueError,"ROLE_INTERNAL_PARENT"):
+                    role.direct_sata_parent("/dev/sdc1","8:33",props)

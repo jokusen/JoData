@@ -158,6 +158,34 @@ def fs_uuid(mount):
     return command('/usr/bin/findmnt', '-rn', '-M', str(mount), '-o', 'UUID')
 
 
+def direct_sata_parent(source,device,properties):
+    """Conservative direct, non-hotplug SATA admission for permanent V7.
+    Physical installation and health qualification remain separate gates.
+    """
+    need(type(source) is str and re.fullmatch(r"/dev/sd[a-z]+[1-9][0-9]*",source),
+         "ROLE_INTERNAL_PARTITION")
+    props=properties.splitlines()
+    need(all(props.count(v)==1 for v in ("DEVTYPE=partition","ID_BUS=ata","ID_ATA=1")),
+         "ROLE_INTERNAL_ATA")
+    row=command("/usr/bin/lsblk","-dn","-o","PKNAME,TYPE,MAJ:MIN",source).split()
+    need(len(row)==3 and re.fullmatch(r"sd[a-z]+",row[0]) and row[1]=="part"
+         and row[2]==device and re.fullmatch("/dev/"+row[0]+r"[1-9][0-9]*",source),
+         "ROLE_INTERNAL_PARENT")
+    parent="/dev/"+row[0]
+    need(command("/usr/bin/lsblk","-dn","-o","TYPE,TRAN,HOTPLUG",parent).split()==["disk","sata","0"],
+         "ROLE_INTERNAL_SATA_REQUIRED")
+    root=command("/usr/bin/findmnt","-rn","-M","/","-o","SOURCE")
+    need(re.fullmatch(r"/dev/(?:sd[a-z]+[1-9][0-9]*|nvme[0-9]+n[0-9]+p[1-9][0-9]*)",root),
+         "ROLE_ROOT_PARENT_UNKNOWN")
+    root_row=command("/usr/bin/lsblk","-dn","-o","PKNAME,TYPE",root).split()
+    need(len(root_row)==2 and re.fullmatch(r"(?:sd[a-z]+|nvme[0-9]+n[0-9]+)",root_row[0])
+         and root_row[1]=="part" and "/dev/"+root_row[0]!=parent,
+         "ROLE_PHYSICAL_SOURCE_SEPARATION")
+    need(re.fullmatch("/dev/"+root_row[0]+(r"p[1-9][0-9]*" if root_row[0].startswith("nvme")
+         else r"[1-9][0-9]*"),root),"ROLE_ROOT_PARENT_UNKNOWN")
+    return parent
+
+
 def observed(config):
     """Read live owner-visible identities. Root's loop inode proof is separate."""
     d = layout(config)
@@ -168,8 +196,10 @@ def observed(config):
     secure_directory(backings)
     need(dev(OUTER.stat().st_dev) == outer['device'] and fs_uuid(OUTER) == d['outer_uuid'],
          'ROLE_OUTER_DEVICE')
-    need('ID_SERIAL_SHORT='+d['outer_serial'] in command('/usr/bin/udevadm', 'info', '-q', 'property',
-                                                    '-n', outer['source']).splitlines(), 'ROLE_OUTER_SERIAL')
+    properties=command('/usr/bin/udevadm', 'info', '-q', 'property', '-n', outer['source'])
+    need(properties.splitlines().count('ID_SERIAL_SHORT='+d['outer_serial'])==1,'ROLE_OUTER_SERIAL')
+    outer['physical_parent']=direct_sata_parent(outer['source'],outer['device'],properties)
+    outer['transport']='sata'
     outer['unique_id'] = unique_mount_id(OUTER)
     outer['uuid'] = d['outer_uuid']
     outer['serial'] = d['outer_serial']
