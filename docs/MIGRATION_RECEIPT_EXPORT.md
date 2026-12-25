@@ -37,3 +37,20 @@ It supports future immutable-transfer reconciliation and avoids naming a
 new generation merely because the same snapshot was captured again.
 It is not proof of an existing remote object; verify the remote identity
 and ciphertext independently before accepting or skipping any transfer.
+
+## Existing Drive transport integration candidate
+
+The sealed-pack adapter creates an immutable standard JoData CAS pack
+containing exactly one ciphertext object. It reuses the established
+owner-only Drive upload/download and pack-restore code. The complete
+generation, recipient, ciphertext digest and pack digest are pinned;
+unchanged generations reuse the same random ciphertext instead of
+re-encrypting on retry. Both preparation and transfer require the caller's
+existing admission (conservative 128 MiB peak). The eventual owner job
+must persist the prepared pin and transfer intent before invoking upload,
+retain uncertain intents, reconcile independently and apply retention
+only under existing approval rules. No production job is registered.
+The pack's restore proof verifies ciphertext bytes, not plaintext recovery;
+the returned receipt explicitly separates those statuses. The same
+owner-lock, key enrollment, storage qualification and offline restore
+gates remain mandatory.
