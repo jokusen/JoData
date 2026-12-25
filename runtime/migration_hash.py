@@ -70,6 +70,11 @@ def setup(db):
     db.execute("""CREATE TABLE IF NOT EXISTS migration_block_evidence(
         path TEXT PRIMARY KEY, binding TEXT NOT NULL, blocks TEXT NOT NULL,
         manifest_sha256 TEXT, checkpoint_sha256 TEXT NOT NULL, checked_utc TEXT NOT NULL)""")
+    # Keep one previous valid checkpoint per path, separate from current
+    # coverage. Same transaction as replacement; never usable by load().
+    db.execute("""CREATE TABLE IF NOT EXISTS migration_previous_evidence(
+        path TEXT PRIMARY KEY, binding TEXT NOT NULL, blocks TEXT NOT NULL,
+        manifest_sha256 TEXT, checkpoint_sha256 TEXT NOT NULL, checked_utc TEXT NOT NULL)""")
     db.commit()
 
 def file_identity(st):
@@ -115,24 +120,52 @@ def manifest(size,blocks):
 def checkpoint_digest(bound,blocks):
     return hashlib.sha256(canonical(dict(binding=bound,blocks=blocks)).encode()).hexdigest()
 
-def load(db,info,bound):
-    row=db.execute("SELECT binding,blocks,manifest_sha256,checkpoint_sha256 FROM migration_block_evidence WHERE path=?",(info["path"],)).fetchone()
-    if row is None or row[0]!=canonical(bound):return [],None
-    need(type(row[1]) is str and len(row[1])<=count(info["size"])*68+2,"CHECKPOINT_SIZE")
+def validated_checkpoint(row,bound):
+    """Validate both historical and current receipts without reading a source."""
+    need(isinstance(bound,dict) and set(bound)=={"scheme","block_bytes","root","path","epoch","uuid","identity"},"CHECKPOINT_BINDING")
+    need(bound["scheme"]==SCHEME and bound["block_bytes"]==BLOCK,"CHECKPOINT_FORMAT")
+    need(all(isinstance(bound[k],str) and bound[k] for k in ("root","path","epoch","uuid")),"CHECKPOINT_BINDING")
+    identity=bound["identity"]
+    need(type(identity) is list and len(identity)==len(FIELDS) and all(type(v) is int for v in identity),"CHECKPOINT_IDENTITY")
+    size=identity[2]
+    need(BLOCK<size<=MAX_FILE and row[0]==canonical(bound),"CHECKPOINT_BINDING")
+    need(type(row[1]) is str and len(row[1])<=count(size)*68+2,"CHECKPOINT_SIZE")
     blocks=json.loads(row[1])
-    need(type(blocks) is list and len(blocks)<=count(info["size"]) and all(type(h) is str and HEX.fullmatch(h) for h in blocks),"CHECKPOINT_BLOCKS")
-    expected=manifest(info["size"],blocks) if len(blocks)==count(info["size"]) else None
+    need(type(blocks) is list and len(blocks)<=count(size) and all(type(h) is str and HEX.fullmatch(h) for h in blocks),"CHECKPOINT_BLOCKS")
+    expected=manifest(size,blocks) if len(blocks)==count(size) else None
     need(row[2]==expected and row[3]==checkpoint_digest(bound,blocks),"CHECKPOINT_DIGEST")
     return blocks,expected
 
+
+def load(db,info,bound):
+    row=db.execute("SELECT binding,blocks,manifest_sha256,checkpoint_sha256 FROM migration_block_evidence WHERE path=?",(info["path"],)).fetchone()
+    if row is None or row[0]!=canonical(bound):return [],None
+    return validated_checkpoint(row,bound)
+
+
 def save(db,info,bound,blocks):
     complete=manifest(info["size"],blocks) if len(blocks)==count(info["size"]) else None
+    encoded=canonical(bound)
     with db:
+        # Preserve evidence before replacing a stale binding. A historical
+        # receipt is not a current proof, even when its metadata matches.
+        old=db.execute("""SELECT binding,blocks,manifest_sha256,checkpoint_sha256,checked_utc
+            FROM migration_block_evidence WHERE path=? AND binding!=?""",(info["path"],encoded)).fetchone()
+        if old is not None:
+            need(type(old[0]) is str and len(old[0])<=16384,"CHECKPOINT_BINDING")
+            prior=json.loads(old[0])
+            validated_checkpoint(old,prior)
+            need(prior["path"]==info["path"],"CHECKPOINT_PATH")
+            db.execute("""INSERT INTO migration_previous_evidence(path,binding,blocks,manifest_sha256,checkpoint_sha256,checked_utc)
+                VALUES(?,?,?,?,?,?) ON CONFLICT(path) DO UPDATE SET binding=excluded.binding,
+                blocks=excluded.blocks,manifest_sha256=excluded.manifest_sha256,
+                checkpoint_sha256=excluded.checkpoint_sha256,checked_utc=excluded.checked_utc""",(info["path"],*old))
         db.execute("""INSERT INTO migration_block_evidence(path,binding,blocks,manifest_sha256,checkpoint_sha256,checked_utc)
             VALUES(?,?,?,?,?,?) ON CONFLICT(path) DO UPDATE SET binding=excluded.binding,
             blocks=excluded.blocks,manifest_sha256=excluded.manifest_sha256,checkpoint_sha256=excluded.checkpoint_sha256,checked_utc=excluded.checked_utc""",
-            (info["path"],canonical(bound),canonical(blocks),complete,checkpoint_digest(bound,blocks),space.stamp()))
+            (info["path"],encoded,canonical(blocks),complete,checkpoint_digest(bound,blocks),space.stamp()))
     return complete
+
 
 def rows(db,roots,device,phase,cursor):
     marks=",".join("?" for _ in roots)
@@ -189,6 +222,21 @@ def step(db,role,medium,progress,*,roots,mounted,ready,epoch,clock=time.monotoni
     need(type(remaining) is int and SLICE<=remaining<=MAX_SLICE,"SLICE_BUDGET")
     result["slice_budget_bytes"]=remaining
     if timing is not None:timing.budget_bytes=remaining
+    def read_failed(rid):
+        # Retry an interrupted file, but do not starve other files forever.
+        prior=result.get("read_retry")
+        attempts=(prior.get("attempts",0) if isinstance(prior,dict)
+                  and prior.get("row")==rid else 0)
+        if type(attempts) is not int or not 0<=attempts<3:attempts=0
+        attempts+=1
+        result["read_retry"]={"row":rid,"attempts":attempts}
+        if attempts<3:return out("WAIT_RESOURCES","SOURCE_READ_RETRY")
+        result.pop("read_retry",None)
+        result["source_read_failed"]=result.get("source_read_failed",0)+1
+        result["blocked"]+=1
+        result["cursor"]=rid
+        return None
+
     for rid,path,root,size,mtime,generation in work:
         if clock()>=deadline or remaining<=0:return out("CONTINUE","SLICE_LIMIT")
         if mounted(role)!=medium:return out("WAIT_MEDIA","MEDIA_CHANGED")
@@ -205,12 +253,23 @@ def step(db,role,medium,progress,*,roots,mounted,ready,epoch,clock=time.monotoni
             elif size<=BLOCK:
                 if size>remaining:return out("CONTINUE","SLICE_BYTES")
                 remaining-=size;result["attempted_read_bytes"]+=size
-                full=measure("whole_read",space.full_digest,info,deadline,max_size=BLOCK)
+                try:
+                    full=measure("whole_read",space.full_digest,info,deadline,max_size=BLOCK)
+                except TimeoutError:
+                    raise
+                except OSError:
+                    retry=read_failed(rid)
+                    if retry:return retry
+                    continue
                 if timing is not None:timing.read_bytes+=size
                 if mounted(role)!=medium:return out("WAIT_MEDIA","MEDIA_CHANGED")
                 def commit_whole():
                     space.save_cached(db,info,sample,full);db.commit()
-                measure("whole_commit",commit_whole)
+                try:
+                    measure("whole_commit",commit_whole)
+                except OSError:
+                    db.rollback()
+                    return out("WAIT_RESOURCES","CHECKPOINT_WRITE_FAILED")
                 if timing is not None:timing.committed_bytes+=size
                 result["whole_sha_files"]+=1
             elif size>MAX_FILE:
@@ -225,13 +284,27 @@ def step(db,role,medium,progress,*,roots,mounted,ready,epoch,clock=time.monotoni
                     if why:return out("WAIT_RESOURCES",why)
                     n=min(BLOCK,size-len(blocks)*BLOCK)
                     remaining-=n;result["attempted_read_bytes"]+=n
-                    h=measure("block_read",read_block,info,len(blocks),deadline,clock=clock)
+                    try:
+                        h=measure("block_read",read_block,info,len(blocks),deadline,clock=clock)
+                    except TimeoutError:
+                        raise
+                    except OSError:
+                        retry=read_failed(rid)
+                        if retry:return retry
+                        break
                     if timing is not None:timing.read_bytes+=n
                     if mounted(role)!=medium:return out("WAIT_MEDIA","MEDIA_CHANGED")
-                    blocks.append(h);complete=measure("block_commit",save,db,info,bound,blocks)
+                    blocks.append(h)
+                    try:
+                        complete=measure("block_commit",save,db,info,bound,blocks)
+                    except OSError:
+                        db.rollback()
+                        return out("WAIT_RESOURCES","CHECKPOINT_WRITE_FAILED")
                     if timing is not None:
                         timing.committed_bytes+=n;timing.committed_blocks+=1
+                if complete is None:continue
                 result["block_manifest_files"]+=1
+            result.pop("read_retry",None)
             result["covered_bytes"]+=size
             result["cursor"]=rid
         except TimeoutError:
