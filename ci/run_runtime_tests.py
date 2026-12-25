@@ -84,7 +84,7 @@ def main():
             suite=unittest.defaultTestLoader.discover(str(stage/"tests"))
             suite=unittest.TestSuite(test for test in flatten(suite)
                 if not test.id().endswith(".test_actual_german_image_ocr"))
-            if suite.countTestCases()!=524:
+            if suite.countTestCases()!=532:
                 raise RuntimeError("UNEXPECTED_RUNTIME_TEST_COUNT")
             result=unittest.TextTestRunner(verbosity=2,resultclass=Result).run(suite)
             wrong=[name for name,module in list(sys.modules.items())
