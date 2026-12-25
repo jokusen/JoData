@@ -28,15 +28,23 @@ def source_for(jobs,index,row):
     name=row.get("file");h=row.get("sha256")
     need(type(h) is str and HEX.fullmatch(h) is not None and name==h+".sqlite3"
          and row.get("restore_verified") is True,"EXPORT_RECEIPT")
+    import project_backup_role as role
+    if jobs.STORE == role.STORE:
+        role.require(jobs.STORE)
+        device = jobs.STORE.stat().st_dev
+    else:
+        device = jobs.HOME.stat().st_dev
     source=cas._physical(jobs.STORE/"databases"/str(index)/name)
     need(type(row.get("bytes")) is int and source.stat().st_size==row["bytes"],"EXPORT_BYTES")
     ident=stream.source_identity(source)
-    need(source.stat().st_dev==jobs.HOME.stat().st_dev,"EXPORT_DEVICE")
+    need(source.stat().st_dev==device,"EXPORT_DEVICE")
     return source,ident
-def checkpoint(source,ident,row,index,progress):
+def checkpoint(source,ident,row,index,progress,store_generation=None):
     p=progress.get("stream_job")
     binding={"index":index,"source_sha256":row["sha256"],"source_identity":ident,
              "source_bytes":row["bytes"],"block_bytes":BLOCK,"format":"gzip-members-v1"}
+    if store_generation is not None:
+        binding["store_generation"] = store_generation
     if not isinstance(p,dict) or p.get("binding")!=binding:
         return dict(binding=binding,phase="plan",plan=[],cursor=0)
     need(p.get("phase") in ("plan","write","verify"),"CHECKPOINT_PHASE")
@@ -165,13 +173,18 @@ def reuse_existing(jobs,index,row,source,ident,*,seconds=60):
     need(size==row["bytes"] and checked.hexdigest()==row["sha256"],"REUSE_RAW_HASH")
     need(cas._digest(source,expected=ident)==(row["sha256"],row["bytes"]) and time.monotonic()<deadline,"REUSE_EXPORT_HASH")
     need(json.loads(cas._physical(p).read_text())==r,"REUSE_RECEIPT_CHANGED")
+    import project_backup_role as role
+    if jobs.STORE == role.STORE:
+        role.require(jobs.STORE)
     return "DONE",dict(compressed_bytes=r["size"],restore_verified=True,local_only=True,
                        backup_method="existing-verified-archive")
 
 
 def tick(jobs,index,row,progress,*,seconds=60):
     source,ident=source_for(jobs,index,row);objects=cas._physical(jobs.STORE/"objects")
-    p=checkpoint(source,ident,row,index,progress)
+    import project_backup_role as role
+    generation = role.require(jobs.STORE).generation if jobs.STORE == role.STORE else None
+    p=checkpoint(source,ident,row,index,progress,generation)
     count=math.ceil(row["bytes"]/BLOCK);deadline=time.monotonic()+seconds
     need(count<=stream.MAX_MEMBERS,"CHUNK_LIMIT")
     # Phase plan is read-only. Source is a previously verified immutable export,
@@ -222,6 +235,8 @@ def tick(jobs,index,row,progress,*,seconds=60):
     import json
     current=json.loads(receipt.read_text())
     need(current==row,"EXPORT_RECEIPT_CHANGED")
+    if generation is not None:
+        need(role.require(jobs.STORE).generation == generation, "ROLE_GENERATION_CHANGED")
     jobs.atomic(jobs.REPORTS/"projektsicherung"/f"compressed-database-{index}.json",
                 {**result,"source_export_sha256":row["sha256"]})
     return "DONE",dict(compressed_bytes=result["size"],restore_verified=True,
