@@ -71,4 +71,41 @@ class GlobalPageTests(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError,'^DUPLICATE_PAGE_PROGRESS$'):
                         d.duplicate_next_page(phase,cursor,rows,processed,limit=2)
 
+    def test_sweep_same_digest_different_size_keyset_order(self):
+        digest = f'{1:064x}'
+        for device in (1, 2):
+            self.db.execute(
+                'insert into evidence values (?,?,?,?,?,?,?)',
+                (digest, 150, device, 100, 1, 150, 'allowed'),
+            )
+        state = {'next_phase': 'sweep', 'next_group_cursor': None}
+        seen = []
+        for _ in range(7):
+            phase, cursor, rows = self.page(state, limit=1)
+            self.assertEqual(phase, 'sweep')
+            seen.extend((row[0], row[1]) for row in rows)
+            state = d.duplicate_next_page(phase, cursor, rows, len(rows), limit=1)
+            if state['sweep_reached_end']:
+                break
+        self.assertTrue(state['sweep_reached_end'])
+        self.assertEqual(seen[:2], [(digest, 100), (digest, 150)])
+        self.assertEqual(seen.count((digest, 100)), 1)
+        self.assertEqual(seen.count((digest, 150)), 1)
+
+    def test_full_final_sweep_page_waits_for_empty_page(self):
+        phase, cursor, rows = self.page({'next_phase': 'sweep'}, limit=5)
+        self.assertEqual(phase, 'sweep')
+        self.assertEqual([row[1] for row in rows], [100, 200, 300, 400, 500])
+        state = d.duplicate_next_page(phase, cursor, rows, len(rows), limit=5)
+        self.assertFalse(state['sweep_reached_end'])
+        self.assertEqual(state['next_phase'], 'sweep')
+        self.assertEqual(state['next_group_cursor'], list(rows[-1][:2]))
+        phase, cursor, empty = self.page(state, limit=5)
+        self.assertEqual(phase, 'sweep')
+        self.assertEqual(empty, [])
+        state = d.duplicate_next_page(phase, cursor, empty, len(empty), limit=5)
+        self.assertTrue(state['sweep_reached_end'])
+        self.assertEqual(state['next_phase'], 'priority')
+        self.assertIsNone(state['next_group_cursor'])
+
 if __name__=='__main__':unittest.main()
