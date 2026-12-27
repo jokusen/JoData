@@ -46,4 +46,29 @@ class GlobalPageTests(unittest.TestCase):
     def test_limit_rejected(self):
         with self.assertRaises(ValueError):self.page({},241)
 
+    def test_interrupted_final_short_sweep_page_resumes_remaining_group(self):
+        phase,cursor,rows=self.page({'next_phase':'sweep'},limit=3)
+        self.assertEqual([x[1] for x in rows],[100,200,300])
+        state=d.duplicate_next_page(phase,cursor,rows,len(rows),limit=3)
+        phase,cursor,rows=self.page(state,limit=3)
+        self.assertEqual([x[1] for x in rows],[400,500])
+        state=d.duplicate_next_page(phase,cursor,rows,1,limit=3)
+        self.assertFalse(state['sweep_reached_end'])
+        self.assertEqual(state['next_phase'],'sweep')
+        self.assertEqual(state['next_group_cursor'],list(rows[0][:2]))
+        phase,cursor,remaining=self.page(state,limit=3)
+        self.assertEqual(remaining,[rows[1]])
+        state=d.duplicate_next_page(phase,cursor,remaining,len(remaining),limit=3)
+        self.assertTrue(state['sweep_reached_end'])
+        self.assertEqual(state['next_phase'],'priority')
+        self.assertIsNone(state['next_group_cursor'])
+
+    def test_invalid_progress_counts_rejected(self):
+        for initial in ({},{'next_phase':'sweep'}):
+            phase,cursor,rows=self.page(initial,limit=2)
+            for processed in (-1,len(rows)+1):
+                with self.subTest(phase=phase,processed=processed):
+                    with self.assertRaisesRegex(ValueError,'^DUPLICATE_PAGE_PROGRESS$'):
+                        d.duplicate_next_page(phase,cursor,rows,processed,limit=2)
+
 if __name__=='__main__':unittest.main()
