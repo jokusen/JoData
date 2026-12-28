@@ -4,6 +4,10 @@ Open-source modules for data inventory, duplicate discovery and storage organisa
 
 **Development status:** portable core and application source, including the worker scheduler and local adapter implementations. Real site configuration, historical host reports, deployment grants, hardware state and unrelated legacy one-off scripts are intentionally excluded. This is not a pre-authorized production installation.
 
+## Retention policy
+
+See [the JoData guardrails](AGENTS.md#retention-and-storage-relief) for data-class backup targets, bounded version history and reuse of verified recovery evidence. These are policy targets, not a claim that automatic retention is implemented or a grant to remove data.
+
 ## Run the tests
 
 Core: Python 3.11 or newer; standard library only.
