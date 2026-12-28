@@ -1,0 +1,27 @@
+# Retention review (first implementation)
+
+This portable module classifies a bounded catalog page using evidence from
+trusted local adapters. It is not a scanner, authorization mechanism or
+execution interface. It never opens a file, accesses a device or changes data.
+
+The first supported cases are redundant media copies, extra personal document
+or photo copies, and superseded database exports. Personal data retain a
+primary and two independent backups; media retain the best proven version
+and one independent backup; an obsolete database export needs both a
+verified current export and an independently recoverable copy of the exact
+historical version. Domain IDs must represent verified failure domains rather
+than paths, mount aliases or hardlinks. The adapter must supply verified
+identity, content, recovery, independence, scope and dependency observations.
+Missing or malformed evidence is held. A protected or referenced item is kept.
+
+The page assessment refuses duplicate candidate IDs and candidate/keeper
+overlap. Potential bytes are estimates, not actual reclaimed space. The caller
+must verify conflicts across pages and freshness before any later operation.
+There is no standing permission, manifest writer, executor integration,
+production configuration, or data operation in this change.
+
+Next stage: feed read-only evidence into the existing scheduler/catalog and
+compare its decisions with the current review results. Keep the existing
+executor, exact approval and critical recovery rules unchanged. A future
+locally reviewed execution policy requires separate implementation, testing
+and authorization, not a bypass of a remote operation restriction.
