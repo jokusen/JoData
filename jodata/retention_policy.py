@@ -9,6 +9,7 @@ from collections import Counter
 
 
 class Kind(str, Enum):
+    UNCLASSIFIED = "unclassified"
     PERSONAL = "personal"
     MEDIA = "media"
     OLD_DATABASE_EXPORT = "old_database_export"
@@ -41,8 +42,8 @@ class Candidate:
     source_content_verified: bool = False
     independent_domains_verified: bool = False
     dependencies_checked: bool = False
-    referenced: bool = True
-    protected: bool = True
+    referenced: bool | None = True
+    protected: bool | None = True
     policy_scope_confirmed: bool = False
     quality_comparison_verified: bool = False
     superseded_export: bool = False
@@ -78,10 +79,11 @@ def _valid_candidate(c):
         and type(c.kind) is Kind and type(c.allocated_bytes) is int
         and 0 < c.allocated_bytes < 2**63 and type(c.keepers) is tuple
         and len(c.keepers) <= 32 and all(_valid_keeper(k) for k in c.keepers)
+        and all(v is None or type(v) is bool for v in (c.referenced, c.protected))
         and all(type(v) is bool for v in (
             c.source_identity_current, c.source_content_verified,
             c.independent_domains_verified, c.dependencies_checked,
-            c.referenced, c.protected, c.policy_scope_confirmed,
+            c.policy_scope_confirmed,
             c.quality_comparison_verified, c.superseded_export,
             c.archive_key_access_confirmed))
     )
@@ -97,8 +99,12 @@ def assess(c):
 
     if not _valid_candidate(c):
         return out(Decision.NEEDS_PROOF, "INVALID_EVIDENCE")
-    if c.protected or c.referenced:
+    if c.protected is True or c.referenced is True:
         return out(Decision.KEEP, "PROTECTED_OR_REFERENCED")
+    if c.protected is None or c.referenced is None:
+        return out(Decision.NEEDS_PROOF, "PROTECTION_OR_REFERENCE_UNKNOWN")
+    if c.kind is Kind.UNCLASSIFIED:
+        return out(Decision.NEEDS_PROOF, "DATA_CLASS_UNKNOWN")
     if not all((c.source_identity_current, c.source_content_verified,
                 c.independent_domains_verified, c.dependencies_checked,
                 c.policy_scope_confirmed)):

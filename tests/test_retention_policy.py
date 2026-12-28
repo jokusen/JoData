@@ -64,6 +64,13 @@ class RetentionPolicyTests(unittest.TestCase):
             with self.subTest(name=name):
                 self.assert_hold(replace(c, keepers=(c.keepers[0], replace(c.keepers[1], **{name: False}))))
 
+    def test_unknown_protection_or_class(self):
+        for c in (candidate(protected=None), candidate(referenced=None),
+                  candidate(Kind.UNCLASSIFIED), candidate(protected=0)):
+            self.assert_hold(c)
+        self.assertEqual(assess(candidate(protected=None)).reason, "PROTECTION_OR_REFERENCE_UNKNOWN")
+        self.assertEqual(assess(candidate(Kind.UNCLASSIFIED)).reason, "DATA_CLASS_UNKNOWN")
+
     def test_only_copy(self):
         self.assert_hold(candidate(keepers=()))
 

@@ -25,3 +25,7 @@ compare its decisions with the current review results. Keep the existing
 executor, exact approval and critical recovery rules unchanged. A future
 locally reviewed execution policy requires separate implementation, testing
 and authorization, not a bypass of a remote operation restriction.
+
+## Existing catalog integration
+
+The existing duplicate planning job now adds a separate retention review to its current page report and bounded progress. It consumes only already-observed catalog groups; it performs no additional scans or hashes and does not change legacy review batches, approvals, or the executor. The new report identifies one possible review source per group, records file-type hints and missing proofs, and separates the catalog allocation upper bound from verified review bytes and approved reclaim bytes. Metadata cannot establish the original/backup assignments, true failure domains, recovery, dependencies or recording quality; these remain unknown. Unknown protection and unclassified data are explicitly held. The page is not a global total. Database exports, packages and caches require their own evidence adapters; this change does not operate on them.

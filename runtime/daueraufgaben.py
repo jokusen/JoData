@@ -28,6 +28,7 @@ import media_catalog
 import seagate_auto
 import space_optimizer
 import topic_catalog
+import retention_catalog
 
 GIB = 1024 ** 3
 # Capacity policy v2, operator-approved 2026-12-05.
@@ -408,7 +409,7 @@ REVIEW_KEEPER_ROLES = ("WD1003", "Toshiba_SATA", "NVMe_OS", "SanDisk_RO",
                        "WD30_RO", "SEAGATE_RETTUNG")
 REVIEW_BATCH_BYTES = 4 * GIB
 REVIEW_BATCH_FILES = 64
-DUPLICATE_PLAN_VERSION = 4
+DUPLICATE_PLAN_VERSION = 5
 
 
 def duplicate_review_batches(groups, live):
@@ -551,12 +552,15 @@ def duplicate_plan(db, progress=None):
                     two_keeper_totals[role] = two_keeper_totals.get(role, 0) + entry["allocated_bytes"]
     page = duplicate_next_page(phase,cursor,rows,processed)
     batches = duplicate_review_batches(confirmed, live)
+    retention = retention_catalog.review_page(confirmed, live,
+        source_roles=REVIEW_SOURCE_ROLES, keeper_roles=REVIEW_KEEPER_ROLES)
     review_count = sum(len(batch["entries"]) for batch in batches)
     review_bytes = sum(batch["allocated_bytes"] for batch in batches)
     data = {"updated": autopilot.stamp(), "groups": confirmed,
             "planning_version": DUPLICATE_PLAN_VERSION,
             "scope": "ALL_IDENTIFIED_MEDIA_REVIEW",
             "page_phase":phase,"groups_reviewed_this_page":processed,**page,
+            "retention_review": retention,
             "review_batches": batches, "review_candidate_count": review_count,
             "review_candidate_bytes": review_bytes,
             "reserve_required_for_review": False,
@@ -569,6 +573,7 @@ def duplicate_plan(db, progress=None):
     return "DONE", {"exact_groups_rechecked": len(confirmed),
                     "candidate_bytes_upper_bound": totals, "approved_reclaim_bytes": 0,
                     "two_keeper_candidate_bytes": two_keeper_totals, "priority_source_role": focus,
+                    "retention_review": retention["summary"],
                     "review_batch_count": len(batches), "review_candidate_count": review_count,
                     "review_candidate_bytes": review_bytes,
                     "report": "dubletten_dauerbetrieb.json","input_signature":signature,
