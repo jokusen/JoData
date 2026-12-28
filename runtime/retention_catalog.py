@@ -10,6 +10,7 @@ from pathlib import PurePosixPath
 import re
 
 from jodata_core.retention_policy import Candidate, Kind, review_batch
+import retention_evidence
 
 MAX_GROUPS = 240  # existing duplicate page bound
 MAX_FILES = 120  # existing group SQL bound
@@ -53,7 +54,7 @@ def _valid(row):
             and 0 <= row["allocated_bytes"] < 2**63)
 
 
-def review_page(groups, live, *, source_roles, keeper_roles):
+def review_page(groups, live, *, source_roles, keeper_roles, observations=None, history_lookup=None):
     """Observe at most one possible extra copy per group, for proof planning.
 
     Only previously checked catalog entries are consumed. We deliberately do
@@ -62,6 +63,7 @@ def review_page(groups, live, *, source_roles, keeper_roles):
     """
     if not isinstance(groups, list) or len(groups) > MAX_GROUPS:
         raise ValueError("RETENTION_PAGE_LIMIT")
+    observations = {} if observations is None else observations
     source_roles = tuple(source_roles)
     keeper_roles = frozenset(keeper_roles)
     seen_paths = Counter()
@@ -114,14 +116,26 @@ def review_page(groups, live, *, source_roles, keeper_roles):
             skipped["PAGE_IDENTITY_CONFLICT"] += 1
             continue
         key = _key(row["path"])
+        source_observation = observations.get(row["path"])
+        observed = retention_evidence.matches(source_observation,row,digest,size,live)
+        # P0 classification is only a conservative positive hold. Other classes
+        # are not a proof of absence of protection.
+        p0 = observed and source_observation.protection_priority == "P0"
+        copies = [item for item in group["files"] if item["path"] != row["path"]
+                  and item["role"] in keeper_roles and _device(live,item["role"]) != device
+                  and retention_evidence.matches(observations.get(item["path"]),item,digest,size,live)]
+        history = (history_lookup(source_observation) if observed and history_lookup
+                   else "NO_APPLICABLE_HISTORY")
         candidate = Candidate(key=key, domain=f"observed-device-{device}",
                               kind=kind, allocated_bytes=row["allocated_bytes"],
-                              source_identity_current=True, protected=None,
+                              source_identity_current=observed, protected=True if p0 else None,
                               referenced=None)
         candidates.append(candidate)
         missing = ["DATA_CLASS_AND_SCOPE", "PROTECTION_AND_DEPENDENCIES",
                    "FRESH_CONTENT", "PHYSICAL_INDEPENDENCE",
                    "ORIGINAL_AND_BACKUP_ASSIGNMENTS", "REMAINING_RECOVERY_PROOF"]
+        if not observed:
+            missing.insert(0,"CURRENT_CATALOG_HASH_IDENTITY")
         if kind is Kind.MEDIA:
             missing.append("BEST_VERSION_AND_RECORDING_IDENTITY")
         rows.append({"candidate_key": key, "content_group_sha256": digest,
@@ -129,6 +143,11 @@ def review_page(groups, live, *, source_roles, keeper_roles):
                      "category_hint": kind.value, "category_confirmed": False,
                      "catalog_allocated_bytes": row["allocated_bytes"],
                      "observed_other_devices": remaining,
+                     "existing_content_observation": ("IDENTITY_BOUND_CACHED_FULL_SHA256" if observed
+                                                      else "NOT_REVALIDATED"),
+                     "observed_matching_copy_devices": len({_device(live,x["role"]) for x in copies}),
+                     "historical_source_check": history,
+                     "p0_protection_hold": p0,
                      "missing_proofs": missing})
     for row, decision in zip(rows, review_batch(tuple(candidates)), strict=True):
         row.update(decision=decision.decision.value, reason=decision.reason,
@@ -137,6 +156,10 @@ def review_page(groups, live, *, source_roles, keeper_roles):
         "groups_seen": len(groups), "review_rows": len(rows),
         "category_hints": dict(Counter(r["category_hint"] for r in rows)),
         "decisions": dict(Counter(r["decision"] for r in rows)),
+        "reused_source_hash_observations": sum(r["existing_content_observation"] == "IDENTITY_BOUND_CACHED_FULL_SHA256" for r in rows),
+        "rows_with_observed_matching_copy": sum(r["observed_matching_copy_devices"] > 0 for r in rows),
+        "p0_protection_holds": sum(r["p0_protection_hold"] for r in rows),
+        "historical_source_checks": dict(Counter(r["historical_source_check"] for r in rows)),
         "skipped_groups": dict(skipped),
         "catalog_allocated_bytes_upper_bound": sum(r["catalog_allocated_bytes"] for r in rows),
         "verified_review_bytes": sum(r["verified_review_bytes"] for r in rows),

@@ -5,6 +5,7 @@ from pathlib import Path
 import tempfile
 import unittest
 from unittest.mock import patch
+from types import SimpleNamespace
 
 import autopilot
 import daueraufgaben as tasks
@@ -125,14 +126,17 @@ class RetentionCatalogTests(unittest.TestCase):
                                (str(root), device))
                     db.execute("INSERT INTO files VALUES(?,?,1,?,?,?,?)",
                                (str(path),str(root),len(data),s.st_mtime_ns,"track.flac","Audio"))
-                    db.execute("""INSERT INTO space_hash_evidence VALUES(?,?,?,?,?,?,?,?,?,?,?,datetime('now'))""",
+                    db.execute("""INSERT INTO space_hash_evidence VALUES(?,?,?,?,?,?,?,?,?,?,?,strftime('%Y-%m-%dT%H:%M:%S+00:00','now'))""",
                                (str(path),str(root),device,s.st_ino,len(data),s.st_mtime_ns,
                                 s.st_ctime_ns,s.st_blocks*512,s.st_nlink,None,digest))
                 db.commit()
 
                 def opened(root, path, device, size, mtime):
                     p, s = rows[path]
-                    return os.open(p, os.O_RDONLY), s
+                    return os.open(p, os.O_RDONLY), SimpleNamespace(
+                        st_dev=device, st_ino=s.st_ino, st_size=s.st_size,
+                        st_mtime_ns=s.st_mtime_ns, st_ctime_ns=s.st_ctime_ns,
+                        st_nlink=s.st_nlink, st_blocks=s.st_blocks)
 
                 with patch.object(tasks, "confirmed_media", return_value=live), patch.object(
                     tasks, "NVME_DATA_ROOTS", (str(live["NVMe_OS"][0]),)), patch.object(
@@ -141,11 +145,13 @@ class RetentionCatalogTests(unittest.TestCase):
                     state, progress = tasks.duplicate_plan(db, {})
                     self.assertEqual(state, "DONE")
                     result = json.loads((reports/"dubletten_dauerbetrieb.json").read_text())
-                    self.assertEqual(result["planning_version"], 5)
+                    self.assertEqual(result["planning_version"], 6)
                     self.assertEqual(result["review_candidate_count"], 1)
                     self.assertEqual(result["review_batches"],
                                      tasks.duplicate_review_batches(result["groups"], live))
                     self.assertEqual(progress["retention_review"]["review_rows"],1)
+                    self.assertEqual(progress["retention_review"]["reused_source_hash_observations"],1)
+                    self.assertEqual(progress["retention_review"]["rows_with_observed_matching_copy"],1)
                     self.assertEqual(progress["retention_review"]["verified_review_bytes"],0)
                     self.assertEqual(progress["approved_reclaim_bytes"],0)
                     self.assertFalse(result["retention_review"]["authorizes_deletion"])

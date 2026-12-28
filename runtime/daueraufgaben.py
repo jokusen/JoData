@@ -29,6 +29,7 @@ import seagate_auto
 import space_optimizer
 import topic_catalog
 import retention_catalog
+import retention_evidence
 
 GIB = 1024 ** 3
 # Capacity policy v2, operator-approved 2026-12-05.
@@ -409,7 +410,7 @@ REVIEW_KEEPER_ROLES = ("WD1003", "Toshiba_SATA", "NVMe_OS", "SanDisk_RO",
                        "WD30_RO", "SEAGATE_RETTUNG")
 REVIEW_BATCH_BYTES = 4 * GIB
 REVIEW_BATCH_FILES = 64
-DUPLICATE_PLAN_VERSION = 5
+DUPLICATE_PLAN_VERSION = 6
 
 
 def duplicate_review_batches(groups, live):
@@ -510,6 +511,7 @@ def duplicate_plan(db, progress=None):
           AND h.full_checked_utc>=datetime('now','-30 days')"""
     phase, cursor, rows = duplicate_group_page(db,current,roots,progress)
     confirmed = []
+    observations = {}
     processed = 0
     deadline = time.monotonic() + 20
     totals = {}
@@ -518,8 +520,9 @@ def duplicate_plan(db, progress=None):
         if time.monotonic() >= deadline:
             break
         items = {}
-        for path, root, device, inode, mtime, ctime, blocks, links in db.execute(
-                f"""SELECT h.path,h.root,h.device,h.inode,h.mtime_ns,h.ctime_ns,h.allocated_bytes,h.link_count
+        for path, root, device, inode, mtime, ctime, blocks, links, checked, category, generation in db.execute(
+                f"""SELECT h.path,h.root,h.device,h.inode,h.mtime_ns,h.ctime_ns,h.allocated_bytes,h.link_count,
+                    h.full_checked_utc,f.category,f.generation
                 {current} AND h.full_sha256=? AND h.size=? ORDER BY h.path LIMIT 120""",
                 (*roots, digest, size)):
             if time.monotonic() >= deadline:
@@ -532,6 +535,11 @@ def duplicate_plan(db, progress=None):
             if (st.st_ino, st.st_ctime_ns, st.st_nlink) != (inode, ctime, links):
                 continue
             role = roots[root]
+            evidence = retention_evidence.observe(path=path,root=root,generation=generation,
+                role=role,digest=digest,expected=(device,inode,size,mtime,ctime),
+                allocated=blocks,links=links,checked=checked,category=category,observed=st)
+            if evidence is not None:
+                observations[path] = evidence
             items.setdefault((device, inode), {"path": path, "role": role, "allocated_bytes": blocks,
                                                "standalone_link": links == 1})
         if time.monotonic() >= deadline:
@@ -553,7 +561,8 @@ def duplicate_plan(db, progress=None):
     page = duplicate_next_page(phase,cursor,rows,processed)
     batches = duplicate_review_batches(confirmed, live)
     retention = retention_catalog.review_page(confirmed, live,
-        source_roles=REVIEW_SOURCE_ROLES, keeper_roles=REVIEW_KEEPER_ROLES)
+        source_roles=REVIEW_SOURCE_ROLES, keeper_roles=REVIEW_KEEPER_ROLES,
+        observations=observations, history_lookup=retention_evidence.history_reader(db))
     review_count = sum(len(batch["entries"]) for batch in batches)
     review_bytes = sum(batch["allocated_bytes"] for batch in batches)
     data = {"updated": autopilot.stamp(), "groups": confirmed,
