@@ -83,3 +83,16 @@ per-version restore and key proof, permanent domain, fresh historical hash,
 active-use or reference checks are inferred from the directory. All observations
 remain NEEDS_PROOF with zero approved bytes. No new files are written in the
 store. Never use a previous observation as a checkpoint or execution grant.
+
+## Transport cache interruption checks
+
+The existing local approval covers at most one verified regenerable transport
+pack per scheduler tick. Full parent manifests use the producer's manifest
+limit and validated entries. The 4 MiB part limit, 32 MiB raw bound, 36 MiB
+pack bound, cloud proof, original CAS checks and owner lock remain required.
+Before removal the job checks active use twice, including after writing the
+intent, and rechecks receipt, manifests, approval and source identities.
+A missing or inconsistent completion or an unreadable journal holds the
+cache job for reconciliation. Never replay a pending deletion. The job
+cannot remove raw database exports, source files, CAS objects or cloud data.
+Any future storage cutover requires a fresh snapshot of the changed store.

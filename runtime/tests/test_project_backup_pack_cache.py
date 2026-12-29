@@ -13,6 +13,9 @@ import project_backup_jobs as jobs
 
 class PackCacheTests(unittest.TestCase):
     def setUp(self):
+        idle=patch.object(cache,"unused",return_value=True)
+        self.idle=idle.start()
+        self.addCleanup(idle.stop)
         self.temp=tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.root=Path(self.temp.name)
@@ -199,5 +202,58 @@ class PackCacheTests(unittest.TestCase):
             self.assertEqual(scheduler.tick(db,dispatch,now=lambda:10000),("projekt-transportcache","CONTINUE"))
         self.assertFalse(self.pack.exists())
         self.assertGreater(db.execute("select value from daily_work where metric='reclaimed_bytes'").fetchone()[0],0)
+
+    def test_large_producer_manifest_keeps_small_part_limit(self):
+        parent=json.loads(self.parent_path.read_bytes())
+        parent["padding"]="x"*(4*1024**2)
+        self.write(self.parent_path,parent)
+        with self.assertRaises(ValueError):
+            cache.read_json(self.parent_path)
+        self.manifest["parent_manifest_sha256"]=hashlib.sha256(self.parent_path.read_bytes()).hexdigest()
+        self.write(self.mpath,self.manifest)
+        self.pack.unlink()
+        cloud.build_pack(self.store,self.mpath,self.pack)
+        self.receipt.update(archive_bytes=self.pack.stat().st_size,
+                            sha256=hashlib.sha256(self.pack.read_bytes()).hexdigest())
+        self.write(self.rpath,self.receipt)
+        self.rows[0].update(Size=self.receipt["archive_bytes"],Hashes={"sha256":self.receipt["sha256"]})
+        self.assertGreater(self.run_cache(),0)
+        self.assertTrue(self.obj.is_file())
+
+    def test_parent_over_producer_bound_held(self):
+        with patch.object(cache,"PARENT_LIMIT",self.parent_path.stat().st_size-1):
+            self.assertEqual(self.run_cache(),0)
+        self.protected()
+
+    def test_in_use_pack_is_preserved(self):
+        self.idle.return_value=False
+        self.assertEqual(self.run_cache(),0)
+        self.protected()
+        self.assertTrue(cache.journal_clear(self.reports))
+
+    def test_use_after_intent_stops_replay(self):
+        self.idle.side_effect=[True,False]
+        self.assertEqual(self.run_cache(),0)
+        self.assertFalse(cache.journal_clear(self.reports))
+        self.assertEqual(self.run_cache(),0)
+        self.protected()
+
+    def test_pending_intent_blocks_next_tick(self):
+        import types
+        fake=types.SimpleNamespace(REPORTS=self.reports)
+        with patch.object(cache.os,"unlink",side_effect=OSError):
+            self.assertEqual(self.run_cache(),0)
+        self.assertFalse(cache.journal_clear(self.reports))
+        self.assertEqual(cache.tick(fake,{},self.lock,probe=self.probe)[0],"WAIT_PROOF")
+        self.protected()
+
+    def test_mismatched_done_cannot_resolve_intent(self):
+        self.assertGreater(self.run_cache(),0)
+        self.assertTrue(cache.journal_clear(self.reports))
+        p=next((self.reports/"transport-cache-audit").glob("*.done.json"))
+        row=json.loads(p.read_bytes())
+        row["archive_sha256"]="0"*64
+        self.write(p,row)
+        self.assertFalse(cache.journal_clear(self.reports))
 
 if __name__=="__main__":unittest.main()
