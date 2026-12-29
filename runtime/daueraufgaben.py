@@ -163,7 +163,7 @@ def inventory(db, role, medium):
     if not rebind_scopes(db, role, medium):
         return "WAIT_MEDIA", {}
     if role == NVME:
-        outcome = autopilot.scan(db, NVME_DATA_ROOTS, max_files=3000, max_seconds=12)
+        outcome = autopilot.scan(db, NVME_DATA_ROOTS, max_files=3000, max_seconds=12, refresh_changed=True)
         progress = {"new_metadata_entries": outcome["new_metadata_entries"],
                     "warnings": len(outcome["warnings"])}
     else:
@@ -171,7 +171,7 @@ def inventory(db, role, medium):
         budget = 45 if role == "WD20EARX_USB" else 12
         progress = media_catalog.scan_volume(db, role, max_files=3000, max_seconds=budget)
         if role == "Toshiba_SATA" and progress["state"] == "OK":
-            extra = autopilot.scan(db, autopilot.DEFAULT_ROOTS[3:], max_files=500, max_seconds=3)
+            extra = autopilot.scan(db, autopilot.DEFAULT_ROOTS[3:], max_files=500, max_seconds=3, refresh_changed=True)
             progress["indexed"] += extra["new_metadata_entries"]
         if progress["state"] != "OK":
             return "WAIT_PROOF" if progress["state"] == "SCOPE_OVERLAP" else "WAIT_MEDIA", progress

@@ -81,7 +81,8 @@ def scan_volume(db, role, *, max_files, max_seconds):
     if mounted_identity(role) != medium:
         return {'role':role,'state':'IDENTITY_CHANGED','indexed':0}
     result=autopilot.scan(db, list(map(str,roots)), max_files=max_files,
-                          max_seconds=max_seconds, rescan_days=30)
+                          max_seconds=max_seconds, rescan_days=30,
+                          refresh_changed=role in {"Toshiba_SATA","WD1003"})
     current=set(map(str,roots))
     scope_counts={}
     total=0

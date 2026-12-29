@@ -95,7 +95,26 @@ def valid_root(root):
     return info
 
 
-def ensure_scope(db, root, *, rescan_days=7):
+EARLY_REFRESH_MIN_AGE = timedelta(hours=6)
+EARLY_REFRESH_MAX_FILES = 10000
+
+
+def changed_small_scope(db, root, generation, info, finished, now):
+    """A direct directory change is a scheduling hint, never a proof of a move.
+
+    Restrict early re-inventory to small completed scopes. Nested changes
+    without a root timestamp change retain the ordinary periodic scan.
+    """
+    if (finished.tzinfo is None or now-finished < EARLY_REFRESH_MIN_AGE
+            or not finished.timestamp() < info.st_mtime <= now.timestamp()):
+        return False
+    rows=db.execute("""SELECT count(*) FROM (
+        SELECT 1 FROM files WHERE root=? AND generation=? LIMIT ?
+    )""", (root,generation,EARLY_REFRESH_MAX_FILES+1)).fetchone()[0]
+    return rows<=EARLY_REFRESH_MAX_FILES
+
+
+def ensure_scope(db, root, *, rescan_days=7, refresh_changed=False):
     info = valid_root(root)
     if info is None:
         return "OFFLINE"
@@ -111,7 +130,9 @@ def ensure_scope(db, root, *, rescan_days=7):
         try:
             finished = datetime.fromisoformat(previous[2])
             fresh = now - finished >= timedelta(days=rescan_days)
-        except ValueError:
+            if (not fresh and refresh_changed and previous[3]=="COMPLETE"):
+                fresh = changed_small_scope(db,root,previous[1],info,finished,now)
+        except (ValueError,TypeError,OverflowError,OSError):
             fresh = False
     if fresh:
         generation = previous[1] + 1 if previous else 1
@@ -179,7 +200,7 @@ def process_directory(db, root, device, generation, folder, cursor,
 
 
 def scan(db, roots=DEFAULT_ROOTS, max_files=2000, max_seconds=20,
-         rescan_days=7):
+         rescan_days=7, refresh_changed=False):
     if not 1 <= max_files <= 10000 or not 1 <= max_seconds <= 90:
         raise ValueError("Safety budget exceeded")
     if not 1 <= rescan_days <= 365:
@@ -190,7 +211,7 @@ def scan(db, roots=DEFAULT_ROOTS, max_files=2000, max_seconds=20,
     for root in roots:
         if time.monotonic() >= deadline or scanned >= max_files:
             break
-        state = ensure_scope(db, root, rescan_days=rescan_days)
+        state = ensure_scope(db, root, rescan_days=rescan_days, refresh_changed=refresh_changed)
         if state in ("OFFLINE", "DEVICE_CHANGED_STOP"):
             problems[str(root)] = state
             continue
