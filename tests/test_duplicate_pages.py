@@ -43,6 +43,61 @@ class GlobalPageTests(unittest.TestCase):
     def test_no_alias_group_or_unregistered_scope(self):
         phase,cursor,rows=self.page({'next_phase':'sweep'},limit=240)
         self.assertEqual(len(rows),5)
+    def test_aliases_do_not_inflate_independent_file_count(self):
+        digest = 'a' * 64
+        self.db.executemany('insert into evidence values (?,?,?,?,?,?,?)', [
+            (digest, 42, 1, 7, 2, 42, 'allowed'),
+            (digest, 42, 1, 7, 2, 42, 'allowed'),
+            (digest, 42, 1, 8, 1, 42, 'allowed'),
+            (digest, 42, 2, 7, 1, 42, 'allowed'),
+            (digest, 42, 3, 9, 1, 42, 'excluded'),
+        ])
+        rows = self.page({'next_phase': 'sweep'}, limit=240)[2]
+        self.assertEqual([row for row in rows if row[0] == digest], [(digest, 42, 3)])
+
+    def test_excluded_copy_cannot_complete_a_group(self):
+        digest = 'e' * 64
+        self.db.execute('insert into evidence values (?,?,?,?,?,?,?)',
+                        (digest, 99999, 1, 3, 1, 99999, 'allowed'))
+        rows = self.page({}, limit=240)[2]
+        self.assertNotIn(digest, [row[0] for row in rows])
+
+    def test_same_hash_different_sizes_across_page_boundary(self):
+        digest = 'a' * 64
+        self.db.executemany('insert into evidence values (?,?,?,?,?,?,?)', [
+            (digest, size, device, size, 1, size, 'allowed')
+            for size in (10, 20) for device in (1, 2)
+        ])
+        self.db.execute('insert into evidence values (?,?,?,?,?,?,?)',
+                        (digest, 15, 1, 15, 1, 15, 'allowed'))
+        state = {'next_phase': 'sweep', 'next_group_cursor': [f'{5:064x}', 500]}
+        for size in (10, 20):
+            phase, cursor, rows = self.page(state, limit=1)
+            self.assertEqual(rows, [(digest, size, 2)])
+            state = d.duplicate_next_page(phase, cursor, rows, 1, limit=1)
+            self.assertEqual(state['next_group_cursor'], [digest, size])
+            self.assertFalse(state['sweep_reached_end'])
+        phase, cursor, rows = self.page(state, limit=1)
+        self.assertEqual(rows, [])
+        self.assertEqual(d.duplicate_next_page(phase, cursor, rows, 0, limit=1),
+                         {'next_phase': 'priority', 'next_group_cursor': None,
+                          'sweep_reached_end': True})
+
+    def test_invalid_cursor_components_restart_priority(self):
+        digest = 'a' * 64
+        for cursor in ([digest, 0], [digest, -1], [digest, True], [digest, '1'],
+                       ['A' * 64, 1], ['g' * 64, 1], [digest], [digest, 1, 2]):
+            with self.subTest(cursor=cursor):
+                self.assertEqual(self.page({'next_phase': 'sweep', 'next_group_cursor': cursor}),
+                                 self.page({}))
+
+    def test_invalid_processed_count_rejected(self):
+        phase, cursor, rows = self.page({'next_phase': 'sweep'})
+        for processed in (-1, len(rows) + 1):
+            with self.subTest(processed=processed):
+                with self.assertRaisesRegex(ValueError, 'DUPLICATE_PAGE_PROGRESS'):
+                    d.duplicate_next_page(phase, cursor, rows, processed, limit=2)
+
     def test_limit_rejected(self):
         with self.assertRaises(ValueError):self.page({},241)
 
