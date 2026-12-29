@@ -54,7 +54,8 @@ def _valid(row):
             and 0 <= row["allocated_bytes"] < 2**63)
 
 
-def review_page(groups, live, *, source_roles, keeper_roles, observations=None, history_lookup=None):
+def review_page(groups, live, *, source_roles, keeper_roles, observations=None, history_lookup=None,
+                reference_probe=None, restore_lookup=None):
     """Observe at most one possible extra copy per group, for proof planning.
 
     Only previously checked catalog entries are consumed. We deliberately do
@@ -109,6 +110,14 @@ def review_page(groups, live, *, source_roles, keeper_roles, observations=None, 
         staged.append((group, row, remaining, device, kind))
     candidates = []
     rows = []
+    # Only observed, nonconflicting media paths enter this bounded positive
+    # dependency probe. Absence of a Mixxx hit is not a general reference proof.
+    ref_paths = [row["path"] for group,row,_,_,kind in staged
+                 if kind is Kind.MEDIA and seen_groups[(group["sha256"],group["logical_bytes_each"])]==1
+                 and all(seen_paths[x["path"]]==1 for x in group["files"])
+                 and retention_evidence.matches(observations.get(row["path"]),row,
+                     group["sha256"],group["logical_bytes_each"],live)]
+    ref_state,hits = reference_probe(tuple(ref_paths)) if reference_probe and ref_paths else ("NOT_CHECKED",set())
     for group, row, remaining, device, kind in staged:
         digest, size = group["sha256"], group["logical_bytes_each"]
         if seen_groups[(digest, size)] != 1 or any(
@@ -126,10 +135,13 @@ def review_page(groups, live, *, source_roles, keeper_roles, observations=None, 
                   and retention_evidence.matches(observations.get(item["path"]),item,digest,size,live)]
         history = (history_lookup(source_observation) if observed and history_lookup
                    else "NO_APPLICABLE_HISTORY")
+        referenced = row["path"] in hits
+        restored = sum(bool(restore_lookup(observations[x["path"]],live))
+                       for x in copies) if restore_lookup else 0
         candidate = Candidate(key=key, domain=f"observed-device-{device}",
                               kind=kind, allocated_bytes=row["allocated_bytes"],
                               source_identity_current=observed, protected=True if p0 else None,
-                              referenced=None)
+                              referenced=True if referenced else None)
         candidates.append(candidate)
         missing = ["DATA_CLASS_AND_SCOPE", "PROTECTION_AND_DEPENDENCIES",
                    "FRESH_CONTENT", "PHYSICAL_INDEPENDENCE",
@@ -147,6 +159,8 @@ def review_page(groups, live, *, source_roles, keeper_roles, observations=None, 
                                                       else "NOT_REVALIDATED"),
                      "observed_matching_copy_devices": len({_device(live,x["role"]) for x in copies}),
                      "historical_source_check": history,
+                     "exact_copy_byte_restore_observations": restored,
+                     "mixxx_reference_hold": referenced,
                      "p0_protection_hold": p0,
                      "missing_proofs": missing})
     for row, decision in zip(rows, review_batch(tuple(candidates)), strict=True):
@@ -159,6 +173,9 @@ def review_page(groups, live, *, source_roles, keeper_roles, observations=None, 
         "reused_source_hash_observations": sum(r["existing_content_observation"] == "IDENTITY_BOUND_CACHED_FULL_SHA256" for r in rows),
         "rows_with_observed_matching_copy": sum(r["observed_matching_copy_devices"] > 0 for r in rows),
         "p0_protection_holds": sum(r["p0_protection_hold"] for r in rows),
+        "mixxx_reference_holds": sum(r["mixxx_reference_hold"] for r in rows),
+        "mixxx_probe_state": ref_state,
+        "rows_with_exact_copy_byte_restore": sum(r["exact_copy_byte_restore_observations"] > 0 for r in rows),
         "historical_source_checks": dict(Counter(r["historical_source_check"] for r in rows)),
         "skipped_groups": dict(skipped),
         "catalog_allocated_bytes_upper_bound": sum(r["catalog_allocated_bytes"] for r in rows),

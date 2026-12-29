@@ -106,3 +106,67 @@ def history_reader(db):
             return "EXACT_SOURCE_NO_MATCH_IN_SELECTED_MANIFESTS"
         return "EXACT_SOURCE_HISTORY_INCOMPLETE"
     return lookup
+
+
+def mixxx_hints(paths, *, home, ready, deadline):
+    """Reuse the existing read-only Mixxx scanner, within remaining tick time."""
+    import time
+    from jodata_core import reference_checks as refs
+    if not paths or len(paths)>240 or time.monotonic()>=deadline:
+        return "NOT_CHECKED",set()
+    if ready():
+        return "DEFERRED_RESOURCES",set()
+    try:
+        # A filename match is a conservative positive hold, not a deletion gate.
+        patterns=refs.match_patterns([{"source":p} for p in paths])
+        hits,_=refs.mixxx(home/".mixxx/mixxxdb.sqlite",patterns,
+                          min(deadline,time.monotonic()+2))
+        return "BOUNDED_MIXXX_CHECK_ONLY",{paths[i] for i in hits}
+    except (OSError,ValueError,sqlite3.Error,TimeoutError):
+        return "MIXXX_UNAVAILABLE_OR_INCOMPLETE",set()
+
+
+def restore_reader(reports):
+    """Only new-format, identity-bound byte-restore observations are reusable.
+
+    Old report status/size/path alone cannot establish the exact restored copy.
+    The observation does not prove a global restore or authorize anything.
+    """
+    import json
+    from pathlib import Path
+    from jodata_core import approval_io, reference_checks
+    index={}
+    try:
+        path=Path(reports)/"bestands_restore.json"
+        if not reference_checks.no_link_dir(path.parent):
+            raise ValueError("REPORT_DIRECTORY")
+        data=json.loads(approval_io.read_private(path,64*1024))
+        if (data.get("policy")!="THREE_MEDIA_VERIFIED_BEFORE_ANONYMOUS_RESTORE_NO_RELEASE"
+                or any(data.get(k) is not False for k in
+                       ("backup_approved","delete_approved","migration_approved"))):
+            raise ValueError("REPORT_POLICY")
+        rows=data["current_restore_entries"]
+        if not isinstance(rows,list) or len(rows)>2:
+            raise ValueError("REPORT_ROWS")
+        for row in rows:
+            for role,proof in row.get("copy_restore_evidence",{}).items():
+                if role not in ("SanDisk_RO","WD1003") or not isinstance(proof,dict):
+                    continue
+                key=(role,proof["path"])
+                if key in index:
+                    raise ValueError("DUPLICATE_COPY")
+                if (proof.get("status")==HISTORY_RESTORED
+                        and row.get("restore_by_copy",{}).get(role)==HISTORY_RESTORED):
+                    index[key]=proof
+    except (OSError,ValueError,TypeError,KeyError,AttributeError):
+        index={}
+
+    def lookup(o,live):
+        if type(o) is not Observation or o.role not in live:
+            return False
+        p=index.get((o.role,o.path),{})
+        return (p.get("sha256")==o.digest and p.get("uuid")==live[o.role][1]
+                and o.fingerprint[0]==live[o.role][2]
+                and p.get("fingerprint")==list(o.fingerprint)
+                and age_valid(p.get("verified_utc"),datetime.now(timezone.utc)))
+    return lookup

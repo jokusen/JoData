@@ -141,11 +141,12 @@ class RetentionCatalogTests(unittest.TestCase):
                 with patch.object(tasks, "confirmed_media", return_value=live), patch.object(
                     tasks, "NVME_DATA_ROOTS", (str(live["NVMe_OS"][0]),)), patch.object(
                     tasks.enrich, "open_checked", side_effect=opened), patch.object(
-                    tasks.autopilot, "REPORTS", reports):
+                    tasks.autopilot, "REPORTS", reports), patch.object(
+                    tasks, "analysis_pressure_reason", return_value="TEST_DEFER"):
                     state, progress = tasks.duplicate_plan(db, {})
                     self.assertEqual(state, "DONE")
                     result = json.loads((reports/"dubletten_dauerbetrieb.json").read_text())
-                    self.assertEqual(result["planning_version"], 6)
+                    self.assertEqual(result["planning_version"], 7)
                     self.assertEqual(result["review_candidate_count"], 1)
                     self.assertEqual(result["review_batches"],
                                      tasks.duplicate_review_batches(result["groups"], live))

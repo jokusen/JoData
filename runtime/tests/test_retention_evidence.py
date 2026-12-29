@@ -1,4 +1,8 @@
 import sqlite3
+import json
+import tempfile
+import time
+from unittest.mock import patch
 import unittest
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
@@ -83,3 +87,62 @@ class EvidenceTests(unittest.TestCase):
         self.assertEqual(result["summary"]["verified_review_bytes"],0)
         self.assertIn("REMAINING_RECOVERY_PROOF",result["rows"][0]["missing_proofs"])
         self.assertFalse(result["authorizes_deletion"])
+
+    def test_mixxx_positive_hold_and_no_negative_release(self):
+        o=evidence.observe(**self.kw)
+        b=self.row|{"path":"/backup/track.flac","role":"WD1003"}
+        group={"files":[self.row,b],"sha256":"a"*64,"logical_bytes_each":100}
+        live=self.live|{"WD1003":(Path("/backup"),"u2",2)}
+        def run(hits):
+            return catalog.review_page([group],live,source_roles=("NVMe_OS",),
+                keeper_roles=("WD1003",),observations={o.path:o},
+                reference_probe=lambda paths: ("BOUNDED_MIXXX_CHECK_ONLY",hits))
+        hit=run({o.path})
+        self.assertEqual(hit["rows"][0]["decision"],"KEEP")
+        self.assertEqual(hit["summary"]["mixxx_reference_holds"],1)
+        self.assertEqual(run(set())["rows"][0]["decision"],"NEEDS_PROOF")
+        self.assertEqual(hit["summary"]["approved_reclaim_bytes"],0)
+
+    def test_mixxx_probe_uses_existing_readonly_scanner(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home=Path(tmp);(home/".mixxx").mkdir()
+            with sqlite3.connect(home/".mixxx/mixxxdb.sqlite") as db:
+                db.execute("CREATE TABLE track_locations(location TEXT)")
+                db.execute("INSERT INTO track_locations VALUES(?)",(self.kw["path"],))
+            paths=(self.kw["path"],"/other/absent.flac")
+            state,hits=evidence.mixxx_hints(paths,home=home,ready=lambda:None,
+                                             deadline=time.monotonic()+3)
+            self.assertEqual(state,"BOUNDED_MIXXX_CHECK_ONLY")
+            self.assertEqual(hits,{paths[0]})
+            state,hits=evidence.mixxx_hints(paths,home=home,ready=lambda:"IO",
+                                             deadline=time.monotonic()+3)
+            self.assertEqual((state,hits),("DEFERRED_RESOURCES",set()))
+
+    def test_restore_report_requires_exact_copy_binding(self):
+        o=replace(evidence.observe(**self.kw),role="WD1003")
+        live={"WD1003":(Path("/source"),"uuid",1)}
+        proof={"path":o.path,"uuid":"uuid","sha256":o.digest,
+               "fingerprint":list(o.fingerprint),"verified_utc":self.now.isoformat(),
+               "status":evidence.HISTORY_RESTORED}
+        row={"restore_by_copy":{"WD1003":evidence.HISTORY_RESTORED}}
+        report={"policy":"THREE_MEDIA_VERIFIED_BEFORE_ANONYMOUS_RESTORE_NO_RELEASE",
+                "backup_approved":False,"delete_approved":False,"migration_approved":False,
+                "current_restore_entries":[row]}
+        with tempfile.TemporaryDirectory() as tmp:
+            p=Path(tmp)/"bestands_restore.json"
+            def save():
+                p.write_text(json.dumps(report));p.chmod(0o600)
+            save()
+            self.assertFalse(evidence.restore_reader(Path(tmp))(o,live))
+            row["copy_restore_evidence"]={"WD1003":proof}
+            save()
+            read=evidence.restore_reader(Path(tmp))
+            self.assertTrue(read(o,live))
+            self.assertFalse(read(replace(o,digest="b"*64),live))
+            self.assertFalse(read(replace(o,fingerprint=(1,3,100,3,4)),live))
+            self.assertFalse(read(o,{"WD1003":(Path("/source"),"other",1)}))
+            proof["verified_utc"]=(self.now-timedelta(days=31)).isoformat()
+            save()
+            self.assertFalse(evidence.restore_reader(Path(tmp))(o,live))
+            p.chmod(0o644)
+            self.assertFalse(evidence.restore_reader(Path(tmp))(o,live))

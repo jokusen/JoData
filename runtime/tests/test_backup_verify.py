@@ -152,6 +152,10 @@ class BackupVerifyTests(unittest.TestCase):
         self.assertEqual("TEMPORARY_FILE_RESTORED_AND_REHASHED",result["status"])
         self.assertEqual(len(payload),result["bytes"])
         self.assertFalse(result["restored_persistently"])
+        self.assertEqual(result["copy_path"],str(target))
+        self.assertEqual(result["copy_sha256"],entry["sha256"])
+        self.assertEqual(result["copy_uuid"],"test")
+        self.assertEqual(result["copy_fingerprint"][1],target.stat().st_ino)
         self.assertEqual(original_files,set(self.reports.iterdir()))
         self.assertEqual(payload,target.read_bytes())
 

@@ -410,7 +410,7 @@ REVIEW_KEEPER_ROLES = ("WD1003", "Toshiba_SATA", "NVMe_OS", "SanDisk_RO",
                        "WD30_RO", "SEAGATE_RETTUNG")
 REVIEW_BATCH_BYTES = 4 * GIB
 REVIEW_BATCH_FILES = 64
-DUPLICATE_PLAN_VERSION = 6
+DUPLICATE_PLAN_VERSION = 7
 
 
 def duplicate_review_batches(groups, live):
@@ -562,7 +562,10 @@ def duplicate_plan(db, progress=None):
     batches = duplicate_review_batches(confirmed, live)
     retention = retention_catalog.review_page(confirmed, live,
         source_roles=REVIEW_SOURCE_ROLES, keeper_roles=REVIEW_KEEPER_ROLES,
-        observations=observations, history_lookup=retention_evidence.history_reader(db))
+        observations=observations, history_lookup=retention_evidence.history_reader(db),
+        reference_probe=lambda paths: retention_evidence.mixxx_hints(paths,
+            home=Path.home(), ready=analysis_pressure_reason, deadline=deadline),
+        restore_lookup=retention_evidence.restore_reader(autopilot.REPORTS))
     review_count = sum(len(batch["entries"]) for batch in batches)
     review_bytes = sum(batch["allocated_bytes"] for batch in batches)
     data = {"updated": autopilot.stamp(), "groups": confirmed,
