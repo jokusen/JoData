@@ -49,3 +49,20 @@ The existing database archive job may verify and reuse a matching already materi
 ## Existing automatic CSV staging housekeeping
 
 The established export-temp-aufraeumen job resumes a bounded, ordered page instead of inspecting only the first 64 entries every day. It retains the existing private staging namespace, file age, producer header, ownership, no-link, use and size checks, 12-file and 512-MiB limits. A page is limited to 64 candidates and a 15-second admission window; an unexpectedly large directory is held for review. No original, backup, database export, other cache or external directory is eligible. No new deletion authority is introduced. Tests create disposable synthetic CSV files only.
+
+## Durable CSV housekeeping and retention evidence
+
+Only the existing CSV staging job uses the queue's additive csv_cleanup_log
+table. A FULL or stronger synchronous setting is required. Each candidate
+gets a committed PENDING row with a digest of its staging name and metadata,
+allocated bytes and time. Recheck use and identity, skip changed entries,
+and record REMOVED only after directory fsync. A pending row after restart
+holds CSV cleanup in WAIT_PROOF even if the directory disappeared. Reconcile
+against local evidence before any further cleanup. Never infer reclaimed
+space from a missing file or replay an uncertain operation. Other jobs can
+continue. The log does not authorize removal and contains no original paths.
+
+Review also requires explicit inactivity and verified permanent retention
+targets. Temporary USB storage and laptops cannot satisfy the keeper count.
+Catalog hints cannot establish these facts. Database and user-file execution
+remain outside CSV housekeeping.

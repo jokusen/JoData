@@ -6,7 +6,7 @@ from jodata.retention_policy import Candidate, Keeper, Kind, Decision, assess, r
 def keeper(key, domain, role, **kw):
     return Keeper(key, domain, role, **{
         "identity_current": True, "recovery_verified": True,
-        "equivalent": True, "best_version": True, **kw})
+        "permanent_target_verified": True, "equivalent": True, "best_version": True, **kw})
 
 
 def candidate(kind=Kind.MEDIA, **kw):
@@ -14,7 +14,7 @@ def candidate(kind=Kind.MEDIA, **kw):
         "key": "extra", "domain": "disk0", "kind": kind, "allocated_bytes": 100,
         "source_identity_current": True, "source_content_verified": True,
         "independent_domains_verified": True, "dependencies_checked": True,
-        "referenced": False, "protected": False, "policy_scope_confirmed": True,
+        "active_use": False, "referenced": False, "protected": False, "policy_scope_confirmed": True,
         "quality_comparison_verified": True, "superseded_export": True,
         "archive_key_access_confirmed": True, "keepers": (
             keeper("best", "disk1", "primary"), keeper("backup", "disk2", "backup")),
@@ -26,6 +26,19 @@ class RetentionPolicyTests(unittest.TestCase):
         result = assess(c)
         self.assertNotEqual(result.decision, Decision.REVIEW_CANDIDATE)
         self.assertEqual(result.potential_bytes, 0)
+
+    def test_active_or_unobservable_source(self):
+        for active in (True, None, 0, "no"):
+            self.assert_hold(candidate(active_use=active))
+        self.assertEqual(assess(candidate(active_use=True)).decision, Decision.KEEP)
+
+    def test_temporary_or_unknown_keeper_cannot_count(self):
+        c = candidate()
+        for i in range(2):
+            for flag in (False, None, 1):
+                copies = list(c.keepers)
+                copies[i] = replace(copies[i], permanent_target_verified=flag)
+                self.assert_hold(replace(c, keepers=tuple(copies)))
 
     def test_media_review(self):
         r = assess(candidate())

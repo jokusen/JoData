@@ -145,6 +145,7 @@ def review_page(groups, live, *, source_roles, keeper_roles, observations=None, 
         candidates.append(candidate)
         missing = ["DATA_CLASS_AND_SCOPE", "PROTECTION_AND_DEPENDENCIES",
                    "FRESH_CONTENT", "PHYSICAL_INDEPENDENCE",
+                   "ACTIVE_USE_CHECK", "PERMANENT_KEEPER_TARGETS",
                    "ORIGINAL_AND_BACKUP_ASSIGNMENTS", "REMAINING_RECOVERY_PROOF"]
         if not observed:
             missing.insert(0,"CURRENT_CATALOG_HASH_IDENTITY")

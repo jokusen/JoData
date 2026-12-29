@@ -30,6 +30,7 @@ class Keeper:
     recovery_verified: bool = False
     equivalent: bool = False
     best_version: bool = False
+    permanent_target_verified: bool = False
 
 
 @dataclass(frozen=True)
@@ -49,6 +50,7 @@ class Candidate:
     superseded_export: bool = False
     archive_key_access_confirmed: bool = False
     keepers: tuple[Keeper, ...] = ()
+    active_use: bool | None = None
 
 
 @dataclass(frozen=True)
@@ -69,7 +71,7 @@ def _valid_keeper(k):
         type(k) is Keeper and _identifier(k.key) and _identifier(k.domain)
         and k.role in ("primary", "backup", "current_database", "historical_archive")
         and all(type(v) is bool for v in (
-            k.identity_current, k.recovery_verified, k.equivalent, k.best_version))
+            k.identity_current, k.recovery_verified, k.equivalent, k.best_version, k.permanent_target_verified))
     )
 
 
@@ -79,7 +81,7 @@ def _valid_candidate(c):
         and type(c.kind) is Kind and type(c.allocated_bytes) is int
         and 0 < c.allocated_bytes < 2**63 and type(c.keepers) is tuple
         and len(c.keepers) <= 32 and all(_valid_keeper(k) for k in c.keepers)
-        and all(v is None or type(v) is bool for v in (c.referenced, c.protected))
+        and all(v is None or type(v) is bool for v in (c.referenced, c.protected, c.active_use))
         and all(type(v) is bool for v in (
             c.source_identity_current, c.source_content_verified,
             c.independent_domains_verified, c.dependencies_checked,
@@ -111,7 +113,12 @@ def assess(c):
         return out(Decision.NEEDS_PROOF, "REQUIRED_EVIDENCE_MISSING")
     if c.key in {k.key for k in c.keepers} or len({k.key for k in c.keepers}) != len(c.keepers):
         return out(Decision.NEEDS_PROOF, "COPY_IDENTITY_CONFLICT")
-    copies = [k for k in c.keepers if k.identity_current and k.recovery_verified]
+    if c.active_use is True:
+        return out(Decision.KEEP, "ACTIVE_USE")
+    if c.active_use is None:
+        return out(Decision.NEEDS_PROOF, "ACTIVE_USE_UNKNOWN")
+    copies = [k for k in c.keepers if k.identity_current and k.recovery_verified
+              and k.permanent_target_verified]
 
     if c.kind is Kind.OLD_DATABASE_EXPORT:
         if not c.superseded_export or not c.archive_key_access_confirmed:

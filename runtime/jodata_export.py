@@ -1,6 +1,7 @@
 """Owned CSV staging and bounded housekeeping. Linux only."""
 from contextlib import contextmanager
 import ctypes
+import hashlib
 import fcntl
 from itertools import islice
 import os
@@ -73,7 +74,30 @@ def unused(path):
     except (OSError,subprocess.SubprocessError):
         return False
 
-def cleanup(reports, *, clock=time.time, cursor=None):
+def identity(info):
+    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns,
+            info.st_ctime_ns, info.st_nlink, info.st_blocks)
+
+
+def record_intent(queue, name, info):
+    binding = hashlib.sha256(repr((name, identity(info))).encode()).hexdigest()
+    with queue:
+        return queue.execute(
+            "INSERT INTO csv_cleanup_log(started_ns,identity,allocated,outcome) "
+            "VALUES(?,?,?,'PENDING')",
+            (time.time_ns(), binding, info.st_blocks*512)).lastrowid
+
+
+def record_result(queue, entry, outcome):
+    with queue:
+        changed = queue.execute(
+            "UPDATE csv_cleanup_log SET finished_ns=?,outcome=? "
+            "WHERE id=? AND outcome='PENDING'", (time.time_ns(), outcome, entry))
+        if changed.rowcount != 1:
+            raise RuntimeError("CSV_JOURNAL_CONFLICT")
+
+
+def cleanup(reports, *, queue, clock=time.time, cursor=None):
     """Bounded sweep of the existing private, producer-owned CSV staging area.
 
     The scheduler may resume at the last inspected filename. A cursor only
@@ -84,6 +108,13 @@ def cleanup(reports, *, clock=time.time, cursor=None):
               "scanned":0,"next_cursor":None,"more":False}
     if cursor is not None and (type(cursor) is not str or not NAMES.fullmatch(cursor)):
         raise ValueError("Invalid export cleanup cursor")
+    if (queue is None or queue.in_transaction
+            or queue.execute("PRAGMA synchronous").fetchone()[0] < 2):
+        return {**result, "blocked": "DURABLE_QUEUE_REQUIRED"}
+    pending = queue.execute(
+        "SELECT id FROM csv_cleanup_log WHERE outcome='PENDING'").fetchone()
+    if pending:
+        return {**result, "blocked": "CSV_RECONCILIATION_REQUIRED", "intent": pending[0]}
     if not (Path(reports)/STAGING).exists():
         return result
     with export_lock(reports) as parent:
@@ -119,19 +150,28 @@ def cleanup(reports, *, clock=time.time, cursor=None):
                     if not unused(Path(reports)/STAGING/name):
                         continue
                     current=os.stat(name,dir_fd=fd,follow_symlinks=False)
-                    if (current.st_dev,current.st_ino,current.st_size,current.st_mtime_ns,current.st_ctime_ns,current.st_nlink)!=(
-                            info.st_dev,info.st_ino,info.st_size,info.st_mtime_ns,info.st_ctime_ns,info.st_nlink):
+                    if identity(current) != identity(info):
                         continue
-                    os.unlink(name,dir_fd=fd)
-                    result["removed"]+=1
-                    result["allocated_bytes"]+=info.st_blocks*512
                 except FileNotFoundError:
-                    # An entry can disappear between enumeration and inspection.
                     continue
+                entry = record_intent(queue, name, info)
+                # Recheck use and identity after the durable commit. Any
+                # ambiguous failure from unlink onward leaves PENDING intact.
+                try:
+                    idle = unused(Path(reports)/STAGING/name)
+                    current = os.stat(name, dir_fd=fd, follow_symlinks=False)
+                except FileNotFoundError:
+                    idle = False
+                if not idle or identity(current) != identity(info):
+                    record_result(queue, entry, "SKIPPED")
+                    continue
+                os.unlink(name, dir_fd=fd)
+                os.fsync(fd)
+                record_result(queue, entry, "REMOVED")
+                result["removed"] += 1
+                result["allocated_bytes"] += info.st_blocks*512
             if not result["more"]:
                 result["next_cursor"]=None
-            if result["removed"]:
-                os.fsync(fd)
             fs=os.fstatvfs(parent)
             result["reclaimed_bytes"]=min(result["allocated_bytes"],max(0,fs.f_bavail*fs.f_frsize-before))
         finally:
