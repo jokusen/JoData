@@ -41,3 +41,7 @@ Planning version 7 uses the existing read-only Mixxx reference checker for obser
 ## Release compatibility
 
 Preserve the existing music-quality review job and its bounded prefix-only evidence when incorporating retention review. The music job is not a recording-identity, quality or deletion authority. Synthetic tests cover scheduling, protected sources, evidence reuse and bounded retry. No site catalog, actual media, deployment permission or cleanup authority is included.
+
+## Read-only archive reuse at capacity
+
+The existing database archive job may verify and reuse a matching already materialized archive even at the store ceiling. The ordinary media identity and reserve checks still apply. The reuse routine checks all compressed and original bytes and the producer receipt is reread. No new compressed objects, scratch files, or receipts are created on this path. Missing or different archives remain waiting for capacity; corrupt or changed evidence cannot complete the job. No change to deletion authorization, retention execution, store ceiling or physical reserve.
