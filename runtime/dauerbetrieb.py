@@ -111,6 +111,13 @@ CREATE TABLE IF NOT EXISTS jobs (
     progress TEXT NOT NULL DEFAULT '{}'
 );
 CREATE INDEX IF NOT EXISTS jobs_due ON jobs(due);
+CREATE TABLE IF NOT EXISTS csv_cleanup_log (
+    id INTEGER PRIMARY KEY, started_ns INTEGER NOT NULL, finished_ns INTEGER,
+    identity TEXT NOT NULL, allocated INTEGER NOT NULL,
+    outcome TEXT NOT NULL CHECK(outcome IN ('PENDING','REMOVED','SKIPPED'))
+);
+CREATE UNIQUE INDEX IF NOT EXISTS csv_single_pending ON csv_cleanup_log(outcome)
+    WHERE outcome='PENDING';
 CREATE TABLE IF NOT EXISTS daily_work (
     day TEXT NOT NULL, metric TEXT NOT NULL, value INTEGER NOT NULL,
     PRIMARY KEY(day, metric)
@@ -528,6 +535,8 @@ def run_locked(args, parser, lock):
         slot_started=time.monotonic_ns()
         timing_log={}
         def measured_dispatch(name,progress):
+            if name == "export-temp-aufraeumen":
+                return tasks.dispatch(name, progress, cache_lock=lock, queue=db)
             state,result=tasks.dispatch(name,progress,cache_lock=lock)
             if name==MIGRATION_WINDOW_JOB and "migration_timing" in result:
                 timing_log["migration_timing"]=result["migration_timing"]

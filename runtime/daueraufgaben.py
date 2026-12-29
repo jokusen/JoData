@@ -804,7 +804,7 @@ def migration_dispatch(progress,cache_lock):
     return state,{**result,"migration_timing":timing.snapshot()}
 
 
-def dispatch(name, progress, *, cache_lock=None):
+def dispatch(name, progress, *, cache_lock=None, queue=None):
     if name == "musik-qualitaetspruefung":
         import music_quality_job as music
         import jodata_workload_guard as guard
@@ -849,7 +849,7 @@ def dispatch(name, progress, *, cache_lock=None):
         if reason:
             return "WAIT_RESOURCES", {**progress,"resource_wait":reason}
     if name == "export-temp-aufraeumen":
-        result=jodata_export.cleanup(autopilot.REPORTS,cursor=progress.get("next_cursor"))
+        result=jodata_export.cleanup(autopilot.REPORTS,queue=queue,cursor=progress.get("next_cursor"))
         state="WAIT_PROOF" if result.get("blocked") else "CONTINUE" if result["more"] else "DONE"
         return state,result
     if name == "nvme-reserve":
