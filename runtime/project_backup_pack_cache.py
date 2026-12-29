@@ -312,6 +312,25 @@ def reclaim_one(store,reports,project,lock,*,probe=remote_probe,pack=None):
         return 0
 
 
+def layout_candidates(store, project, paths, deadline):
+    """Negative prefilter only. No path or eligibility comes from the index."""
+    if not paths:
+        return []
+    parts = physical(store/"manifests"/project/"parts")
+    possible = set()
+    for count, item in enumerate(parts.glob("*/layout-v2/*.json"), 1):
+        need(count <= 4096 and time.monotonic() < deadline)
+        parent = item.parent.parent.name
+        if not (re.fullmatch("[0-9a-f]{32}", parent)
+                and re.fullmatch("0|[1-9][0-9]{0,3}", item.stem)):
+            continue
+        key = hashlib.sha256(f"{parent}:layout-v2:{item.stem}".encode()).hexdigest()[:32]
+        possible.add(key+".tar.gz")
+    # Keep the existing per-project cursor order for any potentially live
+    # project. Unmatched projects are reconsidered from scratch next tick.
+    return paths if any(p.name in possible for p in paths) else []
+
+
 def tick(jobs, progress, lock, *, probe=remote_probe):
     # Same scheduler and lock; this job never uploads, and never starts another job.
     if not approved(jobs.REPORTS):
@@ -328,12 +347,22 @@ def tick(jobs, progress, lock, *, probe=remote_probe):
         return "WAIT_PROOF",{"reason":"OWN_DRIVE_CLIENT_REQUIRED"}
     projects=tuple(sorted(set(jobs.PROJECTS)|{"JoData-Kontrollzustand"}))
     candidates=[]
+    skipped = 0
+    deadline = time.monotonic()+2
     for project in projects:
         root=physical(jobs.STORE/"packs"/project)
         if root.is_dir():
             paths=[p for p in root.iterdir() if re.fullmatch(r"[0-9a-f]{32}\.tar\.gz",p.name)]
             need(len(paths)<=256)
-            candidates.extend((project+"/"+p.name,project,p) for p in paths)
+            try:
+                relevant = layout_candidates(jobs.STORE, project, paths, deadline)
+            except (OSError, RuntimeError, ValueError):
+                return "WAIT_PROOF", {"reason":"CACHE_LAYOUT_INDEX_UNAVAILABLE"}
+            skipped += len(paths)-len(relevant)
+            candidates.extend((project+"/"+p.name,project,p) for p in relevant)
+    if not candidates and skipped:
+        return "DONE", {"cursor":"","reclaimed_bytes":0,"without_layout":skipped,
+                        "reason":"NO_MATCHING_TRANSPORT_LAYOUT"}
     if not candidates:
         return "DONE",{"cursor":"","reclaimed_bytes":0,"reason":"NO_TRANSPORT_PACKS"}
     candidates.sort()
@@ -346,4 +375,4 @@ def tick(jobs, progress, lock, *, probe=remote_probe):
         return "WAIT_PROOF", {"reason":"TRANSPORT_CACHE_RECONCILIATION_REQUIRED"}
     # A failed proof advances the existing persisted cursor too; no starvation.
     return "CONTINUE" if amount else "DONE",{"cursor":key,
-            "reclaimed_bytes":amount,"project":project,"reason":"VERIFIED_CACHE_REMOVED" if amount else "PROTECTED_OR_NOT_READY"}
+            "reclaimed_bytes":amount,"without_layout":skipped,"project":project,"reason":"VERIFIED_CACHE_REMOVED" if amount else "PROTECTED_OR_NOT_READY"}

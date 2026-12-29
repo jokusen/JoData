@@ -139,6 +139,37 @@ class PackCacheTests(unittest.TestCase):
         a,b=[json.loads(p.read_text()) for p in files]
         self.assertEqual({a["state"],b["state"]},{"INTENT","REMOVED"})
         self.assertEqual(a["archive_sha256"],self.receipt["sha256"])
+    def test_absent_layout_does_not_spend_remote_slot(self):
+        import types
+        fake=types.SimpleNamespace(REPORTS=self.reports,STORE=self.store,PROJECTS={self.project:None},
+            own_client_ready=lambda:True,media_ready=lambda **kw:None)
+        old=self.mpath.with_suffix(".missing")
+        self.mpath.rename(old)
+        with patch.object(cache,"reclaim_one") as op:
+            state,after=cache.tick(fake,{},self.lock,probe=self.probe)
+            op.assert_not_called()
+        self.assertEqual(after["without_layout"],1)
+        self.protected()
+        old.rename(self.mpath)
+        self.assertEqual(cache.tick(fake,after,self.lock,probe=self.probe)[0],"CONTINUE")
+
+    def test_layout_hint_does_not_authorize_a_changed_receipt(self):
+        import types
+        fake=types.SimpleNamespace(REPORTS=self.reports,STORE=self.store,PROJECTS={self.project:None},
+            own_client_ready=lambda:True,media_ready=lambda **kw:None)
+        self.write(self.rpath,dict(self.receipt,restore_verified=False))
+        state,after=cache.tick(fake,{},self.lock,probe=self.probe)
+        self.assertEqual(after["reclaimed_bytes"],0)
+        self.protected()
+
+    def test_layout_index_timeout_holds(self):
+        import types
+        fake=types.SimpleNamespace(REPORTS=self.reports,STORE=self.store,PROJECTS={self.project:None},
+            own_client_ready=lambda:True,media_ready=lambda **kw:None)
+        with patch.object(cache,"layout_candidates",side_effect=ValueError):
+            self.assertEqual(cache.tick(fake,{},self.lock,probe=self.probe)[0],"WAIT_PROOF")
+        self.protected()
+
     def test_same_queue_bounded_tick(self):
         import types
         fake=types.SimpleNamespace(REPORTS=self.reports,STORE=self.store,PROJECTS={self.project:None},
