@@ -66,3 +66,20 @@ Review also requires explicit inactivity and verified permanent retention
 targets. Temporary USB storage and laptops cannot satisfy the keeper count.
 Catalog hints cannot establish these facts. Database and user-file execution
 remain outside CSV housekeeping.
+
+## Database history observation
+
+A successful database archive job reports a separate db_history observation
+in its existing queue result. The bounded scan checks up to 256 directory
+entries and holds larger sets without partial totals. It binds the producer
+receipt to the database index and current export, excludes the current file,
+aliases and SQLite sidecars, and rechecks metadata. A current sidecar holds
+the whole review, even for an empty WAL. Counts are diagnostic only.
+The archive outcome remains independent of the history observation.
+
+Receipt age measures time since capture or receipt update. It cannot prove
+that a snapshot is current. No approved history boundary, independent
+per-version restore and key proof, permanent domain, fresh historical hash,
+active-use or reference checks are inferred from the directory. All observations
+remain NEEDS_PROOF with zero approved bytes. No new files are written in the
+store. Never use a previous observation as a checkpoint or execution grant.

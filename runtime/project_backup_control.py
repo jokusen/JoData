@@ -49,6 +49,14 @@ def compress_object(source,objects,seconds=75):
 
 
 def database_object(index,progress):
+    # A previous observation is never a checkpoint or a fresh proof.
+    if "db_history" in progress:
+        progress = dict(progress)
+        progress.pop("db_history")
+    return _archive_database(index, progress)
+
+
+def _archive_database(index, progress):
     reason=jobs.media_ready()
     # The store ceiling constrains additional allocation, not verification
     # of a previously materialized archive. All other media/reserve failures
@@ -63,6 +71,18 @@ def database_object(index,progress):
     import project_backup_stream_job as stream_job
     import project_backup_budget as budget
     source,ident=stream_job.source_for(jobs,index,row)
+    def completed(outcome):
+        state, result = outcome
+        if state != "DONE":
+            return outcome
+        import retention_evidence
+        try:
+            review = retention_evidence.database_history(jobs, index, row, source, ident)
+        except (OSError, ValueError, RuntimeError, TypeError, KeyError, IndexError):
+            review = {"decision": "NEEDS_PROOF", "reason": "OBSERVATION_UNAVAILABLE",
+                      "approved_bytes": 0}
+        return state, {**result, "db_history": review}
+
     reused=stream_job.reuse_existing(jobs,index,row,source,ident)
     if reused is not None:
         # The previous reuse routine verifies all compressed and original
@@ -70,13 +90,13 @@ def database_object(index,progress):
         if json.loads(cas._physical(receipt).read_text())!=row:
             raise ValueError('EXPORT_RECEIPT_CHANGED')
         if reason==jobs.STORE_LIMIT:
-            return reused[0],{**reused[1],'additional_archive_bytes':0,
-                              'store_full_read_only_reuse':True}
-        return reused
+            return completed((reused[0],{**reused[1],'additional_archive_bytes':0,
+                              'store_full_read_only_reuse':True}))
+        return completed(reused)
     if reason:
         return 'WAIT_RESOURCES',{**progress,'reason':reason}
     if stream_job.select_method(source.stat().st_size)=='gzip-members-v1':
-        return stream_job.tick(jobs,index,row,progress)
+        return completed(stream_job.tick(jobs,index,row,progress))
     capacity=budget.admission(jobs.STORE,jobs.HOME,budget.archive_peak(source.stat().st_size))
     if not capacity['allowed']:return budget.wait_result(progress,capacity)
     if cas._digest(source)[0]!=row['sha256']:raise ValueError('database export hash changed')
@@ -93,7 +113,7 @@ def database_object(index,progress):
     else:chunks=[{'sha256':result['sha256'],'size':result['size']}]
     jobs.atomic(jobs.REPORTS/'projektsicherung'/f'compressed-database-{index}.json',
                 {**result,'chunks':chunks,'source_export_sha256':row['sha256'],'restore_verified':True})
-    return 'DONE',{'compressed_bytes':result['size'],'restore_verified':True,'local_only':True}
+    return completed(('DONE',{'compressed_bytes':result['size'],'restore_verified':True,'local_only':True}))
 
 
 RESTORE_BLOCK=8*1024**2
