@@ -28,6 +28,8 @@ import media_catalog
 import seagate_auto
 import space_optimizer
 import topic_catalog
+import retention_catalog
+import retention_evidence
 
 GIB = 1024 ** 3
 # Capacity policy v2, operator-approved 2026-12-05.
@@ -58,6 +60,7 @@ SPECS = {
     "dubletten-planung": ("analyse", 4, 3600, 140),
     "medien-foto-pruefung": ("analyse", 5, 86400, 180),
     "medien-audio-pruefung": ("analyse", 5, 86400, 240),
+    "musik-qualitaetspruefung": ("analyse", 6, 3600, 0),
     "migration-hash/WD30_RO": ("analyse", 2, 86400, 300),
     "dubletten-pruefung": ("analyse", 2, 3600, 0),
     "dubletten-ausfuehrung": ("none", 3, 300, 0),
@@ -408,7 +411,7 @@ REVIEW_KEEPER_ROLES = ("WD1003", "Toshiba_SATA", "NVMe_OS", "SanDisk_RO",
                        "WD30_RO", "SEAGATE_RETTUNG")
 REVIEW_BATCH_BYTES = 4 * GIB
 REVIEW_BATCH_FILES = 64
-DUPLICATE_PLAN_VERSION = 4
+DUPLICATE_PLAN_VERSION = 7
 
 
 def duplicate_review_batches(groups, live):
@@ -509,6 +512,7 @@ def duplicate_plan(db, progress=None):
           AND h.full_checked_utc>=datetime('now','-30 days')"""
     phase, cursor, rows = duplicate_group_page(db,current,roots,progress)
     confirmed = []
+    observations = {}
     processed = 0
     deadline = time.monotonic() + 20
     totals = {}
@@ -517,8 +521,9 @@ def duplicate_plan(db, progress=None):
         if time.monotonic() >= deadline:
             break
         items = {}
-        for path, root, device, inode, mtime, ctime, blocks, links in db.execute(
-                f"""SELECT h.path,h.root,h.device,h.inode,h.mtime_ns,h.ctime_ns,h.allocated_bytes,h.link_count
+        for path, root, device, inode, mtime, ctime, blocks, links, checked, category, generation in db.execute(
+                f"""SELECT h.path,h.root,h.device,h.inode,h.mtime_ns,h.ctime_ns,h.allocated_bytes,h.link_count,
+                    h.full_checked_utc,f.category,f.generation
                 {current} AND h.full_sha256=? AND h.size=? ORDER BY h.path LIMIT 120""",
                 (*roots, digest, size)):
             if time.monotonic() >= deadline:
@@ -531,6 +536,11 @@ def duplicate_plan(db, progress=None):
             if (st.st_ino, st.st_ctime_ns, st.st_nlink) != (inode, ctime, links):
                 continue
             role = roots[root]
+            evidence = retention_evidence.observe(path=path,root=root,generation=generation,
+                role=role,digest=digest,expected=(device,inode,size,mtime,ctime),
+                allocated=blocks,links=links,checked=checked,category=category,observed=st)
+            if evidence is not None:
+                observations[path] = evidence
             items.setdefault((device, inode), {"path": path, "role": role, "allocated_bytes": blocks,
                                                "standalone_link": links == 1})
         if time.monotonic() >= deadline:
@@ -551,12 +561,19 @@ def duplicate_plan(db, progress=None):
                     two_keeper_totals[role] = two_keeper_totals.get(role, 0) + entry["allocated_bytes"]
     page = duplicate_next_page(phase,cursor,rows,processed)
     batches = duplicate_review_batches(confirmed, live)
+    retention = retention_catalog.review_page(confirmed, live,
+        source_roles=REVIEW_SOURCE_ROLES, keeper_roles=REVIEW_KEEPER_ROLES,
+        observations=observations, history_lookup=retention_evidence.history_reader(db),
+        reference_probe=lambda paths: retention_evidence.mixxx_hints(paths,
+            home=Path.home(), ready=analysis_pressure_reason, deadline=deadline),
+        restore_lookup=retention_evidence.restore_reader(autopilot.REPORTS))
     review_count = sum(len(batch["entries"]) for batch in batches)
     review_bytes = sum(batch["allocated_bytes"] for batch in batches)
     data = {"updated": autopilot.stamp(), "groups": confirmed,
             "planning_version": DUPLICATE_PLAN_VERSION,
             "scope": "ALL_IDENTIFIED_MEDIA_REVIEW",
             "page_phase":phase,"groups_reviewed_this_page":processed,**page,
+            "retention_review": retention,
             "review_batches": batches, "review_candidate_count": review_count,
             "review_candidate_bytes": review_bytes,
             "reserve_required_for_review": False,
@@ -569,6 +586,7 @@ def duplicate_plan(db, progress=None):
     return "DONE", {"exact_groups_rechecked": len(confirmed),
                     "candidate_bytes_upper_bound": totals, "approved_reclaim_bytes": 0,
                     "two_keeper_candidate_bytes": two_keeper_totals, "priority_source_role": focus,
+                    "retention_review": retention["summary"],
                     "review_batch_count": len(batches), "review_candidate_count": review_count,
                     "review_candidate_bytes": review_bytes,
                     "report": "dubletten_dauerbetrieb.json","input_signature":signature,
@@ -786,7 +804,13 @@ def migration_dispatch(progress,cache_lock):
     return state,{**result,"migration_timing":timing.snapshot()}
 
 
-def dispatch(name, progress, *, cache_lock=None):
+def dispatch(name, progress, *, cache_lock=None, queue=None):
+    if name == "musik-qualitaetspruefung":
+        import music_quality_job as music
+        import jodata_workload_guard as guard
+        return music.step(progress,reports=autopilot.REPORTS,catalog_path=autopilot.DATABASE,
+                          mounted=mounted,host_health=passive_host_health,
+                          load_reason=background_load_reason,workload_reason=guard.reason,lock=cache_lock)
     if name in {"medien-foto-pruefung", "medien-audio-pruefung"}:
         import media_review as media
         import jodata_workload_guard as guard
@@ -825,7 +849,9 @@ def dispatch(name, progress, *, cache_lock=None):
         if reason:
             return "WAIT_RESOURCES", {**progress,"resource_wait":reason}
     if name == "export-temp-aufraeumen":
-        return "DONE", jodata_export.cleanup(autopilot.REPORTS)
+        result=jodata_export.cleanup(autopilot.REPORTS,queue=queue,cursor=progress.get("next_cursor"))
+        state="WAIT_PROOF" if result.get("blocked") else "CONTINUE" if result["more"] else "DONE"
+        return state,result
     if name == "nvme-reserve":
         return reserve()
     if name == "bereinigung-ausfuehrung":

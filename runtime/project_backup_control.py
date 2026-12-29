@@ -52,7 +52,12 @@ def compress_object(source,objects,seconds=75):
 
 def database_object(index,progress):
     reason=jobs.media_ready()
-    if reason:return 'WAIT_RESOURCES',{**progress,'reason':reason}
+    # The store ceiling constrains additional allocation, not verification
+    # of a previously materialized archive. All other media/reserve failures
+    # still prevent work. No new archive, receipt or scratch file is written
+    # in the store-full branch.
+    if reason and reason!=jobs.STORE_LIMIT:
+        return 'WAIT_RESOURCES',{**progress,'reason':reason}
     receipt=jobs.REPORTS/'projektsicherung'/f'database-{index}.json'
     if not receipt.exists():return 'WAIT_PROOF',{'reason':'Konsistenter SQLite-Export fehlt'}
     row=json.loads(receipt.read_text())
@@ -61,7 +66,17 @@ def database_object(index,progress):
     import project_backup_budget as budget
     source,ident=stream_job.source_for(jobs,index,row)
     reused=stream_job.reuse_existing(jobs,index,row,source,ident)
-    if reused is not None:return reused
+    if reused is not None:
+        # The previous reuse routine verifies all compressed and original
+        # bytes. Also bind the current producer receipt before reporting DONE.
+        if json.loads(cas._physical(receipt).read_text())!=row:
+            raise ValueError('EXPORT_RECEIPT_CHANGED')
+        if reason==jobs.STORE_LIMIT:
+            return reused[0],{**reused[1],'additional_archive_bytes':0,
+                              'store_full_read_only_reuse':True}
+        return reused
+    if reason:
+        return 'WAIT_RESOURCES',{**progress,'reason':reason}
     if stream_job.select_method(source.stat().st_size)=='gzip-members-v1':
         return stream_job.tick(jobs,index,row,progress)
     capacity=budget.admission(jobs.STORE,jobs.HOME,budget.archive_peak(source.stat().st_size))

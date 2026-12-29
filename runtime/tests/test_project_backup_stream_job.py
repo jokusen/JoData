@@ -114,6 +114,67 @@ class IntegrationTests(unittest.TestCase):
         self.assertEqual(self.step({})[0],"WAIT_PROOF")
         self.assertFalse(self.out.exists())
 
+    def test_store_full_reuses_verified_archive_without_writes(self):
+        self.finish(self.plan())
+        def snapshot():
+            return {str(p.relative_to(self.root)):p.read_bytes()
+                    for p in self.root.rglob("*") if p.is_file()}
+        before=snapshot()
+        with patch.object(j,"media_ready",return_value=j.STORE_LIMIT), \
+             patch.object(a,"tick") as writer, \
+             patch.object(c,"compress_object") as compress, \
+             patch.object(j,"atomic") as publish, \
+             patch.object(b,"admission") as capacity:
+            state,after=self.step({})
+            self.assertEqual(state,"DONE")
+            self.assertTrue(after["store_full_read_only_reuse"])
+            self.assertEqual(after["additional_archive_bytes"],0)
+            for op in (writer,compress,publish,capacity):
+                op.assert_not_called()
+        self.assertEqual(snapshot(),before)
+
+    def test_store_full_without_matching_archive_cannot_write(self):
+        self.finish(self.plan())
+        self.export(b"changed export")
+        pending={"stream_job":{"fixture":1}}
+        with patch.object(j,"media_ready",return_value=j.STORE_LIMIT), \
+             patch.object(a,"tick") as writer, \
+             patch.object(c,"compress_object") as compress:
+            state,after=self.step(pending)
+            self.assertEqual(state,"WAIT_RESOURCES")
+            self.assertEqual(after["stream_job"],pending["stream_job"])
+            writer.assert_not_called()
+            compress.assert_not_called()
+
+    def test_store_full_corrupt_archive_never_reports_done(self):
+        self.finish(self.plan())
+        obj=next((self.store/"objects").iterdir())
+        obj.write_bytes(b"x"*obj.stat().st_size)
+        with patch.object(j,"media_ready",return_value=j.STORE_LIMIT), \
+             patch.object(a,"tick") as writer:
+            with self.assertRaises((ValueError,OSError,EOFError)):
+                self.step({})
+            writer.assert_not_called()
+
+    def test_noncapacity_media_failure_still_prevents_reuse(self):
+        self.finish(self.plan())
+        with patch.object(j,"media_ready",return_value="fixture busy"), \
+             patch.object(a,"reuse_existing") as reuse:
+            self.assertEqual(self.step({})[0],"WAIT_RESOURCES")
+            reuse.assert_not_called()
+
+    def test_changed_producer_receipt_during_reuse_rejected(self):
+        self.finish(self.plan())
+        real=a.reuse_existing
+        def drift(*args,**kwargs):
+            result=real(*args,**kwargs)
+            (self.receipts/"database-0.json").write_text(json.dumps(self.row|{"changed":True}))
+            return result
+        with patch.object(j,"media_ready",return_value=j.STORE_LIMIT), \
+             patch.object(a,"reuse_existing",side_effect=drift):
+            with self.assertRaisesRegex(ValueError,"EXPORT_RECEIPT_CHANGED"):
+                self.step({})
+
     def test_control_sequential_restore_and_exact_paths(self):
         self.finish(self.plan())
         receipt=json.loads(self.out.read_text())
