@@ -37,3 +37,7 @@ Planning version 6 reuses the already checked open file identity and the exact c
 ## Dependency hints and exact byte-restore observations
 
 Planning version 7 uses the existing read-only Mixxx reference checker for observed media candidates, within the remaining page time and existing resource checks. A positive match holds the file; a negative result never establishes absence of other references. The existing bounded anonymous restore probe now records the actual restored copy path, UUID, SHA-256 and fingerprint, and the restore report binds them to the same three-copy observation. Only a matching current catalog observation can reuse this byte-restore evidence. Older reports without these bindings remain incomplete; no historical claims are upgraded. No extra permanent backup, new restore job, executor change or authority is introduced.
+
+## Release compatibility
+
+Preserve the existing music-quality review job and its bounded prefix-only evidence when incorporating retention review. The music job is not a recording-identity, quality or deletion authority. Synthetic tests cover scheduling, protected sources, evidence reuse and bounded retry. No site catalog, actual media, deployment permission or cleanup authority is included.
