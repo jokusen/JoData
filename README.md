@@ -1,5 +1,7 @@
 # JoData
 
+**Licensing:** New own contributions follow the [reciprocal licensing policy](LICENSING.md); existing MIT releases and third-party rights remain intact.
+
 Open-source modules for data inventory, duplicate discovery and storage organisation within the Jo-System.
 
 **Development status:** portable core and application source, including the worker scheduler and local adapter implementations. Real site configuration, historical host reports, deployment grants, hardware state and unrelated legacy one-off scripts are intentionally excluded. This is not a pre-authorized production installation.
@@ -42,4 +44,4 @@ Machine-specific configuration, file catalogs, backups, logs, credentials and ra
 
 Existing project overview: https://github.com/jokusen/Jo-System
 
-License: MIT.
+Pre-transition code: MIT. New own contributions: see [LICENSING.md](LICENSING.md).
