@@ -281,12 +281,39 @@ def migration_window_candidate(db, now, *, competing=True):
     return None
 
 
+def due_cache_under_pressure(db, now):
+    """Offer one already due cache slot, without changing due dates or grants."""
+    row = db.execute("""SELECT * FROM jobs WHERE name='projekt-transportcache'
+        AND group_name='backups' AND priority=2 AND due<=?
+        AND state IN ('READY','CONTINUE','DONE')""", (now,)).fetchone()
+    if row is None:
+        return None
+    if row["last_started"] is not None:
+        ordinary = db.execute("""SELECT name FROM jobs WHERE priority!=0
+            AND name NOT IN ('projekt-transportcache',?) AND last_started>?
+            LIMIT 2""", (MIGRATION_WINDOW_JOB, row["last_started"])).fetchall()
+        if len(ordinary) < 2:
+            return None
+    for wait in db.execute("""SELECT progress FROM jobs WHERE group_name='backups'
+            AND name!='projekt-transportcache' AND state='WAIT_RESOURCES'"""):
+        try:
+            progress = json.loads(wait[0])
+        except (ValueError, TypeError):
+            continue
+        if isinstance(progress, dict) and progress.get("reason") == CAPACITY_WAIT_REASON:
+            return row
+    return None
+
+
 def claim(db, now, *, migration_window=False):
     with db:
         job = db.execute("""
             SELECT * FROM jobs WHERE due<=? AND state!='RUNNING'
             ORDER BY CASE WHEN priority=0 THEN 0 ELSE 1 END, (priority * 45 + due), due, name LIMIT 1
         """, (now,)).fetchone()
+        if (job is not None and job["priority"] != 0
+                and job["name"] != "projekt-transportcache"):
+            job = due_cache_under_pressure(db, now) or job
         if migration_window and (job is None or job["priority"] != 0):
             preferred = migration_window_candidate(db,now,competing=job is not None and job["name"]!=MIGRATION_WINDOW_JOB)
             if preferred is not None:
