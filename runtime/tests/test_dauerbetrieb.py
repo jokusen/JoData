@@ -31,6 +31,43 @@ class DurableQueueTests(unittest.TestCase):
     def job(self, name):
         return self.db.execute("SELECT * FROM jobs WHERE name=?", (name,)).fetchone()
 
+    def pressure(self, reason=scheduler.CAPACITY_WAIT_REASON):
+        scheduler.register(self.db, {
+            "projekt-transportcache": ("backups", 2, 60, 0),
+            "projekt-datenbank/0": ("backups", 2, 60, 0)}, self.clock)
+        with self.db:
+            self.db.execute("UPDATE jobs SET state='WAIT_RESOURCES', progress=?,due=? "
+                            "WHERE name='projekt-datenbank/0'",
+                            (json.dumps({"reason":reason}), self.clock+300))
+
+    def test_due_cache_never_preempts_priority_zero(self):
+        self.pressure()
+        self.assertEqual(self.tick(lambda n,p: ("DONE",p))[0],"volume")
+        self.assertEqual(self.tick(lambda n,p: ("DONE",p))[0],"projekt-transportcache")
+
+    def test_io_pressure_does_not_promote_cache(self):
+        self.pressure("IO_PRESSURE")
+        self.tick(lambda n,p: ("DONE",p))
+        self.assertEqual(self.tick(lambda n,p: ("DONE",p))[0],"approved")
+
+    def test_cache_waits_for_two_distinct_ordinary_jobs(self):
+        self.pressure()
+        self.tick(lambda n,p: ("DONE",p))
+        self.tick(lambda n,p: ("CONTINUE",p))
+        self.clock += 1
+        self.assertIsNone(scheduler.due_cache_under_pressure(self.db,self.clock))
+        self.assertEqual(self.tick(lambda n,p: ("DONE",p))[0],"approved")
+        self.assertIsNone(scheduler.due_cache_under_pressure(self.db,self.clock))
+        self.assertEqual(self.tick(lambda n,p: ("DONE",p))[0],"safe")
+        self.assertIsNotNone(scheduler.due_cache_under_pressure(self.db,self.clock))
+
+    def test_cache_due_and_state_gates(self):
+        self.pressure()
+        self.assertIsNone(scheduler.due_cache_under_pressure(self.db,self.clock-1))
+        for state in ("WAIT_APPROVAL","WAIT_PROOF","RETRY","RUNNING","WAIT_RESOURCES"):
+            self.db.execute("UPDATE jobs SET state=? WHERE name='projekt-transportcache'",(state,))
+            self.assertIsNone(scheduler.due_cache_under_pressure(self.db,self.clock))
+
     def test_media_and_approval_wait_without_blocking_safe_work(self):
         captured = []
         outcomes = {"volume": "WAIT_MEDIA", "approved": "WAIT_APPROVAL", "safe": "DONE"}
