@@ -17,6 +17,9 @@ HEADER = b"Quelldatei,Inventarbereich,Prioritaet,Pruefgrund,Groesse_Bytes,Schutz
 MIN_AGE = 86400
 MAX_TOTAL = 512 * 1024**2
 MAX_FILES = 12
+MAX_SCAN = 64
+MAX_DIRECTORY_ENTRIES = 4096
+PAGE_SECONDS = 15
 DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 
 @contextmanager
@@ -70,9 +73,17 @@ def unused(path):
     except (OSError,subprocess.SubprocessError):
         return False
 
-def cleanup(reports, *, clock=time.time):
-    """Only files published into our private staging area may be discarded."""
-    result = {"removed":0,"allocated_bytes":0,"reclaimed_bytes":0}
+def cleanup(reports, *, clock=time.time, cursor=None):
+    """Bounded sweep of the existing private, producer-owned CSV staging area.
+
+    The scheduler may resume at the last inspected filename. A cursor only
+    affects enumeration, never the existing ownership/content/use checks.
+    New entries inserted behind the cursor are seen on the next daily sweep.
+    """
+    result = {"removed":0,"allocated_bytes":0,"reclaimed_bytes":0,
+              "scanned":0,"next_cursor":None,"more":False}
+    if cursor is not None and (type(cursor) is not str or not NAMES.fullmatch(cursor)):
+        raise ValueError("Invalid export cleanup cursor")
     if not (Path(reports)/STAGING).exists():
         return result
     with export_lock(reports) as parent:
@@ -81,31 +92,44 @@ def cleanup(reports, *, clock=time.time):
             fs = os.fstatvfs(parent)
             before = fs.f_bavail*fs.f_frsize
             with os.scandir(fd) as entries:
-                names = [entry.name for entry in islice(entries, 64)]
+                raw = [entry.name for entry in islice(entries, MAX_DIRECTORY_ENTRIES+1)]
+            if len(raw)>MAX_DIRECTORY_ENTRIES:
+                return {**result,"blocked":"STAGING_DIRECTORY_LIMIT"}
+            names=sorted(n for n in raw if NAMES.fullmatch(n)
+                         and (cursor is None or n>cursor))
+            deadline=time.monotonic()+PAGE_SECONDS
             for name in names:
-                if result["removed"] >= MAX_FILES:
+                if (result["removed"]>=MAX_FILES or result["scanned"]>=MAX_SCAN
+                        or (result["scanned"] and time.monotonic()>=deadline)):
+                    result["more"]=True
                     break
-                if not NAMES.fullmatch(name):
-                    continue
-                info=os.stat(name,dir_fd=fd,follow_symlinks=False)
-                if (not stat.S_ISREG(info.st_mode) or info.st_dev!=os.fstat(fd).st_dev
-                        or info.st_uid!=os.getuid() or info.st_nlink!=1
-                        or clock()-info.st_mtime<MIN_AGE
-                        or result["allocated_bytes"]+info.st_blocks*512>MAX_TOTAL):
-                    continue
-                file=os.open(name,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK,dir_fd=fd)
-                with os.fdopen(file,"rb") as stream:
-                    if os.fstat(stream.fileno())!=info or stream.readline(256).strip()!=HEADER:
+                result["scanned"]+=1
+                result["next_cursor"]=name
+                try:
+                    info=os.stat(name,dir_fd=fd,follow_symlinks=False)
+                    if (not stat.S_ISREG(info.st_mode) or info.st_dev!=os.fstat(fd).st_dev
+                            or info.st_uid!=os.getuid() or info.st_nlink!=1
+                            or clock()-info.st_mtime<MIN_AGE
+                            or result["allocated_bytes"]+info.st_blocks*512>MAX_TOTAL):
                         continue
-                if not unused(Path(reports)/STAGING/name):
+                    file=os.open(name,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK,dir_fd=fd)
+                    with os.fdopen(file,"rb") as stream:
+                        if os.fstat(stream.fileno())!=info or stream.readline(256).strip()!=HEADER:
+                            continue
+                    if not unused(Path(reports)/STAGING/name):
+                        continue
+                    current=os.stat(name,dir_fd=fd,follow_symlinks=False)
+                    if (current.st_dev,current.st_ino,current.st_size,current.st_mtime_ns,current.st_ctime_ns,current.st_nlink)!=(
+                            info.st_dev,info.st_ino,info.st_size,info.st_mtime_ns,info.st_ctime_ns,info.st_nlink):
+                        continue
+                    os.unlink(name,dir_fd=fd)
+                    result["removed"]+=1
+                    result["allocated_bytes"]+=info.st_blocks*512
+                except FileNotFoundError:
+                    # An entry can disappear between enumeration and inspection.
                     continue
-                current=os.stat(name,dir_fd=fd,follow_symlinks=False)
-                if (current.st_dev,current.st_ino,current.st_size,current.st_mtime_ns,current.st_ctime_ns,current.st_nlink)!=(
-                        info.st_dev,info.st_ino,info.st_size,info.st_mtime_ns,info.st_ctime_ns,info.st_nlink):
-                    continue
-                os.unlink(name,dir_fd=fd)
-                result["removed"]+=1
-                result["allocated_bytes"]+=info.st_blocks*512
+            if not result["more"]:
+                result["next_cursor"]=None
             if result["removed"]:
                 os.fsync(fd)
             fs=os.fstatvfs(parent)
