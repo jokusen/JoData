@@ -45,3 +45,7 @@ Preserve the existing music-quality review job and its bounded prefix-only evide
 ## Read-only archive reuse at capacity
 
 The existing database archive job may verify and reuse a matching already materialized archive even at the store ceiling. The ordinary media identity and reserve checks still apply. The reuse routine checks all compressed and original bytes and the producer receipt is reread. No new compressed objects, scratch files, or receipts are created on this path. Missing or different archives remain waiting for capacity; corrupt or changed evidence cannot complete the job. No change to deletion authorization, retention execution, store ceiling or physical reserve.
+
+## Existing automatic CSV staging housekeeping
+
+The established export-temp-aufraeumen job resumes a bounded, ordered page instead of inspecting only the first 64 entries every day. It retains the existing private staging namespace, file age, producer header, ownership, no-link, use and size checks, 12-file and 512-MiB limits. A page is limited to 64 candidates and a 15-second admission window; an unexpectedly large directory is held for review. No original, backup, database export, other cache or external directory is eligible. No new deletion authority is introduced. Tests create disposable synthetic CSV files only.
