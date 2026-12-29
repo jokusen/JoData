@@ -61,6 +61,21 @@ class CurrentRestoreTests(unittest.TestCase):
         self.assertFalse(out["backup_approved"])
         self.assertFalse(out["delete_approved"])
 
+    def test_exact_restore_observation_is_bound_to_same_probe(self):
+        role="WD1003";fp={"device":102,"inode":3,"size":256,"mtime_ns":4,"ctime_ns":5}
+        self.good["results"][0]["copy_fingerprints"]={role:fp}
+        self.good["results"][0]["media_uuids"]={role:role}
+        proof={"status":r.SUCCESS,"bytes":256,"copy_path":self.candidate["paths"][role],
+               "copy_uuid":role,"copy_sha256":self.candidate["sha256"],
+               "copy_fingerprint":list(fp.values()),"at":"2026-01-01T00:00:00+00:00",
+               "restored_persistently":False,"source_unchanged":True}
+        out,_=self.run_case(backup=proof)
+        bound=out["current_restore_entries"][0]["copy_restore_evidence"]
+        self.assertEqual(set(bound),{role})
+        self.assertEqual(bound[role]["fingerprint"],list(fp.values()))
+        out,_=self.run_case(backup=proof|{"copy_fingerprint":[102,9,256,4,5]})
+        self.assertEqual(out["current_restore_entries"][0]["copy_restore_evidence"],{})
+
     def test_source_no_fresh_three_media_hash_skips(self):
         bad={"counts":{},"bytes_read_upper_bound":0,
              "results":[{"source":self.path,"size_bytes":256,

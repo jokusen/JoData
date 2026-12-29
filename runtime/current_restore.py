@@ -59,7 +59,8 @@ def audit(*, db, reports=REPORTS, media=None,
                 "status":"NOT_ATTEMPTED_MANIFEST_MISMATCH","restore_by_copy":{}})
             continue
         current={"source":item["source"],"size_bytes":item["size_bytes"],
-                 "status":"NOT_VERIFIED","restore_by_copy":{}}
+                 "status":"NOT_VERIFIED","restore_by_copy":{},
+                 "copy_restore_evidence":{}}
         for role in COPY_ROLES:
             if role not in media or role not in candidate["paths"]:
                 current["restore_by_copy"][role]="MISSING_MEDIA"
@@ -76,6 +77,21 @@ def audit(*, db, reports=REPORTS, media=None,
                     max_size_bytes=triple.MAX_SINGLE)
                 remaining-=2*proof.get("bytes",0)
                 current["restore_by_copy"][role]=proof["status"]
+                fp=item.get("copy_fingerprints",{}).get(role,{})
+                expected=[fp.get(k) for k in ("device","inode","size","mtime_ns","ctime_ns")]
+                if (proof["status"]==SUCCESS and all(type(v) is int for v in expected)
+                        and proof.get("copy_fingerprint")==expected
+                        and proof.get("copy_path")==candidate["paths"][role]
+                        and proof.get("copy_uuid")==media[role]["uuid"]==item.get("media_uuids",{}).get(role)
+                        and proof.get("copy_sha256")==candidate["sha256"]
+                        and proof.get("bytes")==candidate["size"]
+                        and proof.get("restored_persistently") is False
+                        and proof.get("source_unchanged") is True
+                        and isinstance(proof.get("at"),str)):
+                    current["copy_restore_evidence"][role]={
+                        "path":proof["copy_path"],"uuid":proof["copy_uuid"],
+                        "sha256":proof["copy_sha256"],"fingerprint":expected,
+                        "verified_utc":proof["at"],"status":SUCCESS}
             except (OSError,ValueError,TimeoutError):
                 current["restore_by_copy"][role]="RESTORE_NOT_VERIFIED"
         current["status"]=(

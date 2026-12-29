@@ -245,7 +245,10 @@ def temp_restore_from_toshiba(entry, media, deadline, *, reports=REPORTS,
                 return {"status":"RESTORED_HASH_MISMATCH","bytes":written}
         return {"status":"TEMPORARY_FILE_RESTORED_AND_REHASHED",
                 "bytes":written,"at":timestamp(),"source_role":source_role,
-                "restored_persistently":False,"source_unchanged":True}
+                "restored_persistently":False,"source_unchanged":True,
+                "copy_path":str(target),"copy_uuid":m.get("uuid"),
+                "copy_sha256":entry["sha256"],
+                "copy_fingerprint":list(identity(pre))}
     except (OSError,ValueError,TimeoutError) as exc:
         return {"status":"RESTORE_NOT_VERIFIED_"+type(exc).__name__,
                 "bytes":written}

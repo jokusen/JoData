@@ -1,0 +1,47 @@
+# Retention review (first implementation)
+
+This portable module classifies a bounded catalog page using evidence from
+trusted local adapters. It is not a scanner, authorization mechanism or
+execution interface. It never opens a file, accesses a device or changes data.
+
+The first supported cases are redundant media copies, extra personal document
+or photo copies, and superseded database exports. Personal data retain a
+primary and two independent backups; media retain the best proven version
+and one independent backup; an obsolete database export needs both a
+verified current export and an independently recoverable copy of the exact
+historical version. Domain IDs must represent verified failure domains rather
+than paths, mount aliases or hardlinks. The adapter must supply verified
+identity, content, recovery, independence, scope and dependency observations.
+Missing or malformed evidence is held. A protected or referenced item is kept.
+
+The page assessment refuses duplicate candidate IDs and candidate/keeper
+overlap. Potential bytes are estimates, not actual reclaimed space. The caller
+must verify conflicts across pages and freshness before any later operation.
+There is no standing permission, manifest writer, executor integration,
+production configuration, or data operation in this change.
+
+Next stage: feed read-only evidence into the existing scheduler/catalog and
+compare its decisions with the current review results. Keep the existing
+executor, exact approval and critical recovery rules unchanged. A future
+locally reviewed execution policy requires separate implementation, testing
+and authorization, not a bypass of a remote operation restriction.
+
+## Existing catalog integration
+
+The existing duplicate planning job now adds a separate retention review to its current page report and bounded progress. It consumes only already-observed catalog groups; it performs no additional scans or hashes and does not change legacy review batches, approvals, or the executor. The new report identifies one possible review source per group, records file-type hints and missing proofs, and separates the catalog allocation upper bound from verified review bytes and approved reclaim bytes. Metadata cannot establish the original/backup assignments, true failure domains, recovery, dependencies or recording quality; these remain unknown. Unknown protection and unclassified data are explicitly held. The page is not a global total. Database exports, packages and caches require their own evidence adapters; this change does not operate on them.
+
+## Reuse of existing observations
+
+Planning version 6 reuses the already checked open file identity and the exact cached full SHA-256, including size, inode, device, modification and change time, allocation, link count and the existing 30-day observation age. No extra content read is performed. A mismatched, future, naive or stale observation is not reused. Existing per-source backup history is looked up only on an exact source fingerprint, generation and digest match. It is not a current keeper or recovery proof. The existing P0 classifier may conservatively hold a file, but cannot prove absence of protection. Reports still require fresh content, dependency, role and recovery evidence before any later authorized operation. No new authorization, executor, backup copy, service or queue is introduced.
+
+## Dependency hints and exact byte-restore observations
+
+Planning version 7 uses the existing read-only Mixxx reference checker for observed media candidates, within the remaining page time and existing resource checks. A positive match holds the file; a negative result never establishes absence of other references. The existing bounded anonymous restore probe now records the actual restored copy path, UUID, SHA-256 and fingerprint, and the restore report binds them to the same three-copy observation. Only a matching current catalog observation can reuse this byte-restore evidence. Older reports without these bindings remain incomplete; no historical claims are upgraded. No extra permanent backup, new restore job, executor change or authority is introduced.
+
+## Release compatibility
+
+Preserve the existing music-quality review job and its bounded prefix-only evidence when incorporating retention review. The music job is not a recording-identity, quality or deletion authority. Synthetic tests cover scheduling, protected sources, evidence reuse and bounded retry. No site catalog, actual media, deployment permission or cleanup authority is included.
+
+## Read-only archive reuse at capacity
+
+The existing database archive job may verify and reuse a matching already materialized archive even at the store ceiling. The ordinary media identity and reserve checks still apply. The reuse routine checks all compressed and original bytes and the producer receipt is reread. No new compressed objects, scratch files, or receipts are created on this path. Missing or different archives remain waiting for capacity; corrupt or changed evidence cannot complete the job. No change to deletion authorization, retention execution, store ceiling or physical reserve.
