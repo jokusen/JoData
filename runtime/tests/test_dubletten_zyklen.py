@@ -172,3 +172,26 @@ class CycleTests(unittest.TestCase):
         p,pin=self.manifest(self.reports,[row])
         with self.assertRaisesRegex(ValueError,"EMPTY_CYCLE_HAS_AUTHORITY"):
             z.register(self.reports,p,pin)
+
+    def test_register_rejects_non_active_manifest(self):
+        p,pin=self.manifest(self.reports,[self.row()])
+        other=self.reports/"other.json"
+        other.write_bytes(p.read_bytes());other.chmod(0o600)
+        with self.assertRaisesRegex(ValueError,"NOT_ACTIVE_CYCLE_MANIFEST"):
+            z.register(self.reports,other,pin)
+
+    def test_empty_evidence_rejects_receipts_and_blocked(self):
+        row=self.empty_fixture()
+        self.report([row,self.row("new.jpg")])
+        progress=self.reports/z.PROGRESS
+        data=json.loads(progress.read_text());data["blocked"]={"0":"ValueError:x"}
+        progress.write_text(json.dumps(data))
+        with self.assertRaisesRegex(ValueError,"EMPTY_CYCLE_INCOMPLETE"):
+            z.close_empty(self.reports,self.reports,set())
+        data["blocked"]={}
+        progress.write_text(json.dumps(data))
+        folder=b.approval_path(self.reports).parent
+        folder.mkdir(mode=0o700);folder.chmod(0o700)
+        (folder/"dummy.jsonl").write_text("{}\n")
+        with self.assertRaisesRegex(ValueError,"EMPTY_CYCLE_HAS_RECEIPTS"):
+            z.close_empty(self.reports,self.reports,set())
