@@ -225,4 +225,103 @@ class IntegrationTests(unittest.TestCase):
         receipt=json.loads(self.out.read_text());receipt["sha256"]="0"*64;self.out.write_text(json.dumps(receipt))
         with self.assertRaisesRegex(ValueError,"REUSE_COMPRESSED_HASH"):self.step({})
 
+    def history_fixture(self):
+        live = self.root/"live.sqlite3"
+        live.write_bytes(b"synthetic live")
+        self.stack.enter_context(patch.object(j, "DATABASES", (live,)))
+        self.row.update(source=str(live), integrity_verified=True,
+                        sqlite_check_mode="integrity_check", updated_unix=1)
+        (self.receipts/"database-0.json").write_text(json.dumps(self.row))
+        self.finish(self.plan())
+        extra = self.path.parent/("f"*64+".sqlite3")
+        extra.write_bytes(b"unverified")
+        return extra
+
+    def test_history_full_reuse_is_read_only_and_aggregated(self):
+        import os
+        extra = self.history_fixture()
+        with patch.object(j,"media_ready",return_value=j.STORE_LIMIT):
+            before = {p:p.stat().st_mtime_ns for p in self.root.rglob("*")}
+            state, result = self.step({})
+            self.assertEqual(before,{p:p.stat().st_mtime_ns for p in self.root.rglob("*")})
+        self.assertEqual(state,"DONE")
+        self.assertEqual(result["additional_archive_bytes"],0)
+        review = result["db_history"]
+        self.assertEqual(review["noncurrent_exports"],1)
+        self.assertEqual(review["noncurrent_allocated_bytes"],os.stat(extra).st_blocks*512)
+        self.assertEqual(review["approved_bytes"],0)
+        self.assertNotIn(extra.name,json.dumps(review))
+        self.assertNotIn(str(self.root),json.dumps(review))
+
+    def test_sidecar_and_alias_protection(self):
+        extra = self.history_fixture()
+        extra.with_name(extra.name+"-wal").touch()
+        (extra.parent/("b"*64+".sqlite3")).symlink_to(extra)
+        (extra.parent/("c"*64+".sqlite3")).hardlink_to(extra)
+        r = self.step({})[1]["db_history"]
+        self.assertEqual((r["protected_exports"],r["noncurrent_exports"]),(3,0))
+        self.assertEqual(r["other_entries"],1)
+
+    def test_current_sidecar_holds_observation(self):
+        self.history_fixture()
+        self.path.with_name(self.path.name+"-journal").touch()
+        r = self.step({})[1]["db_history"]
+        self.assertEqual(r["reason"],"CURRENT_SIDECARS")
+        self.assertEqual(r["noncurrent_exports"],1)
+        self.assertEqual(r["approved_bytes"],0)
+
+    def test_current_hardlink_blocks_history(self):
+        self.history_fixture()
+        (self.root/"alias").hardlink_to(self.path)
+        self.assertEqual(self.step({})[1]["db_history"]["reason"],"CURRENT_UNSAFE")
+
+    def test_stale_age_does_not_authorize_expiry(self):
+        self.history_fixture()
+        review = self.step({})[1]["db_history"]
+        self.assertGreater(review["receipt_age_seconds"], 0)
+        self.assertIn("HISTORY_POLICY_BOUNDARY",review["missing"])
+        self.assertEqual(review["approved_bytes"],0)
+        self.assertEqual(review["decision"],"NEEDS_PROOF")
+
+    def test_unrelated_source_receipt(self):
+        self.history_fixture()
+        with patch.object(j,"DATABASES",(self.root/"different",)):
+            self.assertEqual(self.step({})[1]["db_history"]["reason"],"DATABASE_RECEIPT")
+
+    def test_observation_failure_preserves_archive(self):
+        self.history_fixture()
+        with patch("retention_evidence.database_history",side_effect=OSError):
+            state, result = self.step({})
+        self.assertEqual(state,"DONE")
+        self.assertEqual(result["db_history"]["reason"],"OBSERVATION_UNAVAILABLE")
+
+    def test_directory_cap_no_partial_totals(self):
+        self.history_fixture()
+        for i in range(255):
+            (self.path.parent/str(i)).touch()
+        r = self.step({})[1]["db_history"]
+        self.assertEqual(r["reason"],"DIRECTORY_LIMIT")
+        self.assertNotIn("noncurrent_exports",r)
+
+    def test_no_stale_review_on_capacity_wait(self):
+        self.history_fixture()
+        self.export(b"replacement")
+        with patch.object(j,"media_ready",return_value=j.STORE_LIMIT):
+            state, result = self.step({"db_history":{"noncurrent_exports":123}})
+        self.assertEqual(state,"WAIT_RESOURCES")
+        self.assertNotIn("db_history",result)
+
+    def test_history_rechecks_metadata(self):
+        import retention_evidence
+        extra = self.history_fixture()
+        original = Path.lstat
+        def drift(path):
+            observed = original(path)
+            if path == extra:
+                path.write_bytes(b"changed")
+            return observed
+        with patch.object(Path,"lstat",drift):
+            r = retention_evidence.database_history(j,0,self.row,self.path,a.stream.source_identity(self.path))
+        self.assertEqual(r["reason"],"OBSERVATION_CHANGED")
+
 if __name__=="__main__":unittest.main()

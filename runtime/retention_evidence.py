@@ -170,3 +170,81 @@ def restore_reader(reports):
                 and p.get("fingerprint")==list(o.fingerprint)
                 and age_valid(p.get("verified_utc"),datetime.now(timezone.utc)))
     return lookup
+
+
+def database_history(jobs, index, row, source, identity):
+    """Bounded observation only. Never infer expiry from age or filenames."""
+    import json
+    import os
+    import stat
+    import time
+    from itertools import islice
+    import project_backup_store as cas
+
+    def hold(reason):
+        return {"decision": "NEEDS_PROOF", "reason": reason, "approved_bytes": 0}
+
+    def metadata(path):
+        st = path.lstat()
+        return (cas._identity(st), st.st_mode, st.st_uid, st.st_nlink, st.st_blocks)
+
+    if type(index) is not int or not 0 <= index < len(jobs.DATABASES):
+        return hold("DATABASE_INDEX")
+    live = jobs.DATABASES[index]
+    if (row.get("source") != str(live) or row.get("integrity_verified") is not True
+            or row.get("restore_verified") is not True
+            or row.get("sqlite_check_mode") not in ("quick_check", "integrity_check")):
+        return hold("DATABASE_RECEIPT")
+    receipt = jobs.REPORTS/"projektsicherung"/f"database-{index}.json"
+    directory = cas._physical(jobs.STORE/"databases"/str(index))
+    if (not SHA.fullmatch(str(row.get("sha256"))) or row.get("file") != row["sha256"]+".sqlite3"
+            or source != directory/row["file"] or type(row.get("bytes")) is not int
+            or row["bytes"] != identity[2]):
+        return hold("EXPORT_BINDING")
+    live_stat = cas._physical(live).lstat()
+    parent = metadata(directory)
+    if not stat.S_ISREG(live_stat.st_mode) or not stat.S_ISDIR(parent[1]):
+        return hold("DATABASE_TYPE")
+    with os.scandir(directory) as scan:
+        names = {entry.name for entry in islice(scan, 257)}
+    if len(names) > 256:
+        return hold("DIRECTORY_LIMIT")
+    if source.name not in names:
+        return hold("CURRENT_MISSING")
+    current_sidecars = sum(n.startswith(source.name+"-") for n in names)
+    observed = {}
+    protected = other = allocated = older = 0
+    for name in sorted(names):
+        if not re.fullmatch(r"[a-f0-9]{64}\.sqlite3", name):
+            other += 1
+            continue
+        meta = observed[name] = metadata(directory/name)
+        ident, mode, owner, links, blocks = meta
+        unsafe = (not stat.S_ISREG(mode) or owner != os.getuid() or links != 1
+                  or ident[0] != parent[0][0] or ident[2] <= 0
+                  or ident[:2] == [live_stat.st_dev, live_stat.st_ino])
+        if name == source.name:
+            if unsafe or ident != identity:
+                return hold("CURRENT_UNSAFE")
+        elif unsafe or any(n.startswith(name+"-") for n in names):
+            protected += 1
+        else:
+            older += 1
+            allocated += blocks*512
+    if (any(metadata(directory/n) != m for n, m in observed.items())
+            or metadata(directory) != parent
+            or cas._identity(cas._physical(live).lstat())[:2] != cas._identity(live_stat)[:2]
+            or json.loads(cas._physical(receipt).read_text()) != row):
+        return hold("OBSERVATION_CHANGED")
+    stamp = row.get("source_snapshot_unix", row.get("updated_unix"))
+    now = time.time()
+    age = int(now-stamp) if type(stamp) in (float, int) and 0 < stamp <= now else None
+    reason = "CURRENT_SIDECARS" if current_sidecars else "RETENTION_EVIDENCE_INCOMPLETE"
+    return {**hold(reason), "observed_unix": int(now),
+            "current_sidecars": current_sidecars,
+            "receipt_age_seconds": age, "noncurrent_exports": older,
+            "noncurrent_allocated_bytes": allocated, "protected_exports": protected,
+            "other_entries": other,
+            "missing": ["CURRENT_RECOVERY_FRESHNESS", "HISTORY_POLICY_BOUNDARY",
+                        "EXACT_INDEPENDENT_RESTORE_AND_KEY", "PERMANENT_TARGET",
+                        "CONTENT_RECHECK", "REFERENCES_AND_ACTIVE_USE"]}

@@ -13,6 +13,8 @@ import tarfile
 import time
 
 import project_backup_store as cas
+from project_backup_cloud import MAX_MANIFEST as PARENT_LIMIT
+from jodata_export import unused
 import rclone_jodata_oauth as oauth
 
 MAX_PACK = 36 * 1024**2
@@ -107,12 +109,19 @@ def verify_local(store, reports, project, pack, deadline):
     for p in parent_root.glob("*.json"):
         need(time.monotonic()<deadline)
         if parent in p.name:
-            d,h=read_json(p)
+            d,h=read_json(p, PARENT_LIMIT)
             if d.get("generation")==parent:
                 parents.append((p,d,h))
     need(len(parents)==1 and parents[0][1].get("project")==project
          and parents[0][1].get("restore_verified") is True
          and parents[0][2]==m.get("parent_manifest_sha256"))
+    # Only the full producer manifest uses the producer's size ceiling.
+    # Part, receipt, pack and uncompressed limits remain unchanged.
+    original = parents[0][1]
+    need(original.get("schema") == "jodata-project-cas-v1"
+         and type(original.get("files")) is list)
+    cas._validate_entries(original["files"])
+    need(time.monotonic() < deadline)
     files=m.get("files")
     need(type(files) is list and 0 < len(files)<=1024
          and all(type(e.get("size")) is int for e in files)
@@ -198,6 +207,32 @@ def check_candidate(store,reports,project,pack,*,probe=remote_probe,seconds=20):
     evidence["deadline"]=deadline
     return evidence
 
+def journal_clear(reports):
+    """Hold the cache job on an ambiguous interruption, including a lost done record."""
+    try:
+        journal = physical(reports/"transport-cache-audit")
+        if not journal.exists():
+            return True
+        st = journal.lstat()
+        need(stat.S_ISDIR(st.st_mode) and st.st_uid == os.getuid() and not st.st_mode & 0o077)
+        pairs = {}
+        for count, path in enumerate(journal.iterdir(), 1):
+            need(count <= 8192)
+            match = re.fullmatch(r"([0-9a-f]{32})[.](intent|done)[.]json", path.name)
+            need(match is not None)
+            pairs.setdefault(match[1], {})[match[2]] = path
+        for pair in pairs.values():
+            before, _ = read_json(pair["intent"], 8192)
+            after, _ = read_json(pair["done"], 8192)
+            need(before.get("schema") == "jodata-pack-cache-audit-v1"
+                 and before.get("state") == "INTENT"
+                 and type(after.get("removed_unix")) is int
+                 and after == dict(before, state="REMOVED", removed_unix=after["removed_unix"]))
+        return identity(st) == identity(journal.lstat())
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, RuntimeError):
+        return False
+
+
 def reclaim_one(store,reports,project,lock,*,probe=remote_probe,pack=None):
     """Only existing owner calls this after its resource and media gate."""
     if not approved(reports):
@@ -207,6 +242,7 @@ def reclaim_one(store,reports,project,lock,*,probe=remote_probe,pack=None):
         import project_backup_role as role
         if store == role.STORE:
             role.require(store)
+        need(journal_clear(reports))
         root=physical(store/"packs"/project)
         if not root.is_dir():
             return 0
@@ -225,7 +261,7 @@ def reclaim_one(store,reports,project,lock,*,probe=remote_probe,pack=None):
         current,h=read_json(e["receipt_path"])
         manifest,_=read_json(e["manifest_path"])
         need(h==e["receipt_hash"] and current==e["receipt"] and manifest==e["manifest"])
-        _,parent_hash=read_json(e["parent_path"])
+        _,parent_hash=read_json(e["parent_path"], PARENT_LIMIT)
         need(parent_hash==e["parent_hash"])
         need(all(identity(p.lstat())==v for p,v in e["source_identities"].items()))
         need(time.monotonic()<e["deadline"])
@@ -249,6 +285,7 @@ def reclaim_one(store,reports,project,lock,*,probe=remote_probe,pack=None):
             jfd=os.open(journal,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
             try:os.fsync(jfd)
             finally:os.close(jfd)
+        need(unused(pick) and time.monotonic() < e["deadline"])
         record(".intent.json",dict(audit,state="INTENT"))
         need(approved(reports) and time.monotonic()<e["deadline"])
         if store == role.STORE:
@@ -257,6 +294,13 @@ def reclaim_one(store,reports,project,lock,*,probe=remote_probe,pack=None):
         fd=os.open(root,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW|os.O_CLOEXEC)
         try:
             need(os.path.samestat(os.fstat(fd),root.lstat()))
+            need(read_json(e["receipt_path"])[1] == e["receipt_hash"])
+            need(read_json(e["manifest_path"])[0] == e["manifest"])
+            need(read_json(e["parent_path"], PARENT_LIMIT)[1] == e["parent_hash"])
+            need(unused(pick))
+            lock_ok(lock, reports)
+            need(approved(reports) and time.monotonic() < e["deadline"])
+            need(all(identity(p.lstat()) == v for p,v in e["source_identities"].items()))
             need(identity(os.stat(pick.name,dir_fd=fd,follow_symlinks=False))==e["identity"])
             os.unlink(pick.name,dir_fd=fd)
             os.fsync(fd)
@@ -276,6 +320,8 @@ def tick(jobs, progress, lock, *, probe=remote_probe):
         return "WAIT_PROOF",{"reason":"EXISTING_OWNER_LOCK_REQUIRED"}
     try:lock_ok(lock,jobs.REPORTS)
     except (OSError,ValueError,TypeError):return "WAIT_PROOF",{"reason":"EXISTING_OWNER_LOCK_REQUIRED"}
+    if not journal_clear(jobs.REPORTS):
+        return "WAIT_PROOF", {"reason":"TRANSPORT_CACHE_RECONCILIATION_REQUIRED"}
     if jobs.media_ready(cloud_scratch=True) is not None:
         return "WAIT_RESOURCES",{"reason":"TRANSPORT_CACHE_MEDIA_WAIT"}
     if not jobs.own_client_ready():
@@ -296,6 +342,8 @@ def tick(jobs, progress, lock, *, probe=remote_probe):
         cursor=""
     key,project,pack=next((x for x in candidates if x[0]>cursor),candidates[0])
     amount=reclaim_one(jobs.STORE,jobs.REPORTS,project,lock,probe=probe,pack=pack)
+    if not amount and not journal_clear(jobs.REPORTS):
+        return "WAIT_PROOF", {"reason":"TRANSPORT_CACHE_RECONCILIATION_REQUIRED"}
     # A failed proof advances the existing persisted cursor too; no starvation.
     return "CONTINUE" if amount else "DONE",{"cursor":key,
             "reclaimed_bytes":amount,"project":project,"reason":"VERIFIED_CACHE_REMOVED" if amount else "PROTECTED_OR_NOT_READY"}
