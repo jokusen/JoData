@@ -35,6 +35,8 @@ def duplicate_group_page(db, current, roots, progress, *, limit=240):
 
 def duplicate_next_page(phase, cursor, rows, processed, *, limit=240):
     """Advance only across groups whose bounded review has finished."""
+    if phase not in ("priority", "sweep"):
+        raise ValueError("DUPLICATE_PAGE_PHASE")
     if type(processed) is not int or not 0 <= processed <= len(rows):
         raise ValueError("DUPLICATE_PAGE_PROGRESS")
     if phase == "priority":
