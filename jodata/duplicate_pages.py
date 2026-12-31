@@ -37,6 +37,8 @@ def duplicate_next_page(phase, cursor, rows, processed, *, limit=240):
     """Advance only across groups whose bounded review has finished."""
     if phase not in ("priority", "sweep"):
         raise ValueError("DUPLICATE_PAGE_PHASE")
+    if type(limit) is not int or not 1 <= limit <= 240:
+        raise ValueError("DUPLICATE_PAGE_LIMIT")
     if type(processed) is not int or not 0 <= processed <= len(rows):
         raise ValueError("DUPLICATE_PAGE_PROGRESS")
     if phase == "priority":
