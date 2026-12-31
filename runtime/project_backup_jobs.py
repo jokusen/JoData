@@ -24,7 +24,7 @@ HOME = Path(_WORKER["home"])
 BASE = HOME/'JoData'
 STORE = HOME/'JoData-Projektsicherungen'
 REPORTS = BASE/'berichte'
-OAUTH = HOME/'.config/rclone/jodata.conf'
+OAUTH = Path(_WORKER["oauth_config"])
 GIB = 1024**3
 STORE_LIMIT = '20-GiB-Zwischenspeicherbudget erreicht; keine automatische Loeschung'
 CLOUD_RESERVE = 512*1024**2
@@ -361,10 +361,17 @@ def partition_files(rows, limit=256*1024**2):
 def cloud_layout(data,limit=32*1024**2):
     """Represent large files as immutable small objects, retaining exact recipes."""
     import project_backup_store as engine
-    entries=[];recipes=[]
+    entries=[];recipes=[];verified_chunks={}
     for row in data['files']:
         if row['size']<=limit:
             entries.append(row);continue
+        # One verified immutable content object per original digest. Keep a
+        # separate reconstruction recipe for every original pathname.
+        if row['sha256'] in verified_chunks:
+            known_size,chunks=verified_chunks[row['sha256']]
+            if known_size!=row['size']:raise ValueError('conflicting digest size')
+            recipes.append({'path':row['path'],'sha256':row['sha256'],'size':row['size'],'chunks':[dict(c) for c in chunks]})
+            continue
         original=engine._physical(STORE/'objects'/row['sha256'])
         chunks=[];observed=hashlib.sha256();size=0
         with original.open('rb') as stream:
@@ -376,6 +383,7 @@ def cloud_layout(data,limit=32*1024**2):
                 index=len(chunks);path=f'.jodata-chunks/{row["sha256"]}/{index:06d}'
                 entry={'path':path,'size':len(raw),'sha256':sha};entries.append(entry);chunks.append(entry)
         if observed.hexdigest()!=row['sha256'] or size!=row['size']:raise ValueError('original object changed')
+        verified_chunks[row['sha256']]=(size,[dict(c) for c in chunks])
         recipes.append({'path':row['path'],'sha256':row['sha256'],'size':row['size'],'chunks':chunks})
     engine._validate_entries(entries)
     return {**data,'files':entries,'original_file_recipes':recipes,'layout_version':2}
