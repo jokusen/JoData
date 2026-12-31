@@ -76,6 +76,9 @@ def database(path=DATABASE):
         size INTEGER NOT NULL, mtime_ns INTEGER NOT NULL, name_fold TEXT NOT NULL,
         category TEXT NOT NULL
     )""")
+    # Direct-file scopes are disjoint from all descendant scopes. Existing
+    # catalogs implicitly retain their original recursive scope semantics.
+    connection.execute("CREATE TABLE IF NOT EXISTS shallow_scopes (root TEXT PRIMARY KEY)")
     connection.execute("CREATE INDEX IF NOT EXISTS files_meta ON files(name_fold,size)")
     connection.execute("CREATE INDEX IF NOT EXISTS files_scope ON files(root,generation)")
     connection.commit()
@@ -95,7 +98,11 @@ def valid_root(root):
     return info
 
 
-def ensure_scope(db, root, *, rescan_days=7):
+def scope_is_shallow(db, root):
+    return db.execute("SELECT 1 FROM shallow_scopes WHERE root=?",(str(root),)).fetchone() is not None
+
+
+def ensure_scope(db, root, *, rescan_days=7, shallow=False):
     info = valid_root(root)
     if info is None:
         return "OFFLINE"
@@ -105,6 +112,9 @@ def ensure_scope(db, root, *, rescan_days=7):
     ).fetchone()
     if previous and previous[0] != info.st_dev:
         return "DEVICE_CHANGED_STOP"
+    if (previous or scope_is_shallow(db,root)) and scope_is_shallow(db,root)!=shallow:
+        # Never reinterpret a previous recursive scope or its evidence.
+        return "SCOPE_MODE_MISMATCH"
     now = datetime.now(timezone.utc)
     fresh = not previous
     if previous and previous[2]:
@@ -121,6 +131,8 @@ def ensure_scope(db, root, *, rescan_days=7):
             (root,device,generation,started,finished,state,errors)
             VALUES (?,?,?,?,?,?,0)""",
             (root,info.st_dev,generation,stamp(),None,"SCANNING"))
+        if shallow:
+            db.execute("INSERT OR IGNORE INTO shallow_scopes(root) VALUES (?)",(root,))
         db.execute("INSERT INTO dirs (root,folder) VALUES (?,?)", (root,root))
         db.commit()
     return "SCANNING" if fresh or not previous[2] else previous[3]
@@ -130,12 +142,14 @@ from jodata_core.file_proof import scoped_directory
 
 
 def process_directory(db, root, device, generation, folder, cursor,
-                      deadline, remaining):
+                      deadline, remaining, *, shallow=False):
     """Commit cursor after each handled entry; never follow links."""
     written = 0
     finished = True
     error = None
     try:
+        if shallow and folder!=root:
+            raise ValueError("Invalid direct-file scope cursor")
         with scoped_directory(root, folder, device) as fd:
             with os.scandir(fd) as stream:
                 names = sorted(entry.name for entry in stream if entry.name > cursor)
@@ -148,20 +162,23 @@ def process_directory(db, root, device, generation, folder, cursor,
                 try:
                     info = os.stat(name, dir_fd=fd, follow_symlinks=False)
                     if info.st_dev == device:
-                        if stat.S_ISDIR(info.st_mode):
+                        if stat.S_ISDIR(info.st_mode) and not shallow:
                             db.execute("INSERT OR IGNORE INTO dirs(root,folder) VALUES (?,?)",
                                        (root,str(path)))
                         elif stat.S_ISREG(info.st_mode):
                             category, _ = suggestion(kind(path), name, "")
-                            db.execute("""INSERT INTO files
+                            updated=db.execute("""INSERT INTO files
                                 (path,root,generation,size,mtime_ns,name_fold,category)
                                 VALUES (?,?,?,?,?,?,?)
                                 ON CONFLICT(path) DO UPDATE SET
                                 generation=excluded.generation,size=excluded.size,
                                 mtime_ns=excluded.mtime_ns,
-                                name_fold=excluded.name_fold,category=excluded.category""",
+                                name_fold=excluded.name_fold,category=excluded.category
+                                WHERE files.root=excluded.root""",
                                 (str(path),root,generation,info.st_size,info.st_mtime_ns,
                                  name.casefold(),category))
+                            if updated.rowcount!=1:
+                                raise ValueError("File belongs to a different scope")
                             written += 1
                 except (OSError, ValueError, OverflowError):
                     db.execute("UPDATE scopes SET errors=errors+1 WHERE root=?", (root,))
@@ -179,19 +196,24 @@ def process_directory(db, root, device, generation, folder, cursor,
 
 
 def scan(db, roots=DEFAULT_ROOTS, max_files=2000, max_seconds=20,
-         rescan_days=7):
+         rescan_days=7, *, shallow_roots=()):
     if not 1 <= max_files <= 10000 or not 1 <= max_seconds <= 90:
         raise ValueError("Safety budget exceeded")
     if not 1 <= rescan_days <= 365:
         raise ValueError("Invalid rescan interval")
+    roots=tuple(roots)
+    shallow_roots=set(map(str,shallow_roots))
+    if not shallow_roots<=set(map(str,roots)):
+        raise ValueError("Unknown direct-file scan root")
     deadline = time.monotonic() + max_seconds
     scanned = 0
     problems = {}
     for root in roots:
         if time.monotonic() >= deadline or scanned >= max_files:
             break
-        state = ensure_scope(db, root, rescan_days=rescan_days)
-        if state in ("OFFLINE", "DEVICE_CHANGED_STOP"):
+        shallow=str(root) in shallow_roots
+        state = ensure_scope(db, root, rescan_days=rescan_days,shallow=shallow)
+        if state in ("OFFLINE", "DEVICE_CHANGED_STOP", "SCOPE_MODE_MISMATCH"):
             problems[str(root)] = state
             continue
         if state in ("COMPLETE", "PARTIAL"):
@@ -211,7 +233,7 @@ def scan(db, roots=DEFAULT_ROOTS, max_files=2000, max_seconds=20,
                 db.commit()
                 break
             count, err = process_directory(db,str(root),device,generation,*pending,
-                                           deadline,max_files-scanned)
+                                           deadline,max_files-scanned,shallow=shallow)
             scanned += count
             if err:
                 problems[pending[0]] = err
@@ -258,7 +280,8 @@ def status(db, run_result=None):
             "WHERE root=? AND generation=?", (root,cycle)
         ).fetchone()
         pending = db.execute("SELECT COUNT(*) FROM dirs WHERE root=?", (root,)).fetchone()[0]
-        roots.append({"root":root,"state":state,"generation":cycle,"files":count,
+        roots.append({"root":root,"scope_kind":"direct_files" if scope_is_shallow(db,root) else "recursive",
+                      "state":state,"generation":cycle,"files":count,
                       "logical_gib":round(total/GIB,3),"pending_dirs":pending,
                       "started":started,"finished":finished,"read_errors":errors})
     candidates = db.execute("""SELECT COUNT(*) FROM (

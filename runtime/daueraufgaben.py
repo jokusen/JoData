@@ -143,8 +143,17 @@ def roots_for(db, role, mount, device):
 def rebind_scopes(db, role, medium):
     """Retain cursors when a confirmed physical volume gets a new dev_t."""
     mount, _, device = medium
-    planned = (list(map(Path, NVME_DATA_ROOTS)) if role == NVME
-               else media_catalog.disjoint_roots(mount, set(map(Path, autopilot.DEFAULT_ROOTS))))
+    try:
+        if role == NVME:
+            planned=list(map(Path,NVME_DATA_ROOTS))
+        else:
+            plan=media_catalog.scope_plan(mount,autopilot.DEFAULT_ROOTS,device)
+            if not media_catalog.plan_compatible(db,plan):
+                # Let scan_volume report the scope conflict without rebinding.
+                return True
+            planned=list(plan)
+    except (OSError,ValueError):
+        return False
     if role == "Toshiba_SATA":
         planned.append(Path(autopilot.DEFAULT_ROOTS[3]))
     if mounted(role) != medium:
@@ -174,7 +183,7 @@ def inventory(db, role, medium):
             extra = autopilot.scan(db, autopilot.DEFAULT_ROOTS[3:], max_files=500, max_seconds=3)
             progress["indexed"] += extra["new_metadata_entries"]
         if progress["state"] != "OK":
-            return "WAIT_PROOF" if progress["state"] == "SCOPE_OVERLAP" else "WAIT_MEDIA", progress
+            return "WAIT_PROOF" if progress["state"] in ("SCOPE_OVERLAP","SCOPE_PLAN_UNAVAILABLE") else "WAIT_MEDIA", progress
     roots = roots_for(db, role, mount, device)
     # Existing trash scopes are part of the inventory only; content readers skip them.
     if role != NVME:
@@ -195,6 +204,8 @@ def inventory(db, role, medium):
     progress.update(counts)
     if mounted(role) != medium:
         return "WAIT_MEDIA", progress
+    if role != NVME and not progress.get("coverage_complete",False):
+        return ("WAIT_PROOF" if counts["scopes_partial"] or progress["scan_warnings"] else "CONTINUE"), progress
     pending = (counts["pending_directories"] or
                (role != NVME and len(roots) < progress["planned_scopes"]))
     return ("CONTINUE" if pending else "DONE"), progress
@@ -702,6 +713,12 @@ def migration(db):
         complete = bool(roots) and all(db.execute(
             "SELECT state FROM scopes WHERE root=?", (entry,)).fetchone()[0] == "COMPLETE"
             for entry in roots)
+        if role != NVME:
+            try:
+                complete=complete and media_catalog.coverage_complete(
+                    db,media_catalog.scope_plan(root,autopilot.DEFAULT_ROOTS,device),device)
+            except (OSError,ValueError):
+                complete=False
         other_targets = [target["approved_write_bytes"] for name, target in qualified.items()
                          if name != role and live[name][2] != device and target["new_backup_target_approved"]]
         other_usable = sum(other_targets)

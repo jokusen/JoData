@@ -68,20 +68,66 @@ def disjoint_roots(root, reserved):
     return sorted(out)
 
 
+def scope_plan(mount, reserved, device):
+    """Partition a confirmed volume into recursive trees and direct-file roots.
+
+    Reserved paths retain their existing recursive owner. Ancestors are
+    scanned for direct regular files only, never for descendant files.
+    """
+    mount=Path(mount);reserved=set(map(Path,reserved));plan={}
+    if any(mount!=r and mount.is_relative_to(r) for r in reserved):
+        raise ValueError("Reserved ancestor outside volume")
+    def visit(root):
+        if root in reserved or not any(r.is_relative_to(root) for r in reserved):
+            plan[root]=False
+            return
+        plan[root]=True
+        with autopilot.scoped_directory(mount,root,device) as fd, os.scandir(fd) as stream:
+            for entry in stream:
+                info=entry.stat(follow_symlinks=False)
+                if stat.S_ISDIR(info.st_mode) and info.st_dev==device:
+                    visit(root/entry.name)
+    visit(mount)
+    return plan
+
+
+def plan_compatible(db, plan):
+    existing={Path(row[0]):autopilot.scope_is_shallow(db,row[0])
+              for row in db.execute('SELECT root FROM scopes')}
+    return not any((root==old and shallow!=old_shallow) or
+                   (root!=old and ((root.is_relative_to(old) and not old_shallow) or
+                                   (old.is_relative_to(root) and not shallow)))
+                   for root,shallow in plan.items() for old,old_shallow in existing.items())
+
+
+def coverage_complete(db, plan, device):
+    return bool(plan) and plan_compatible(db,plan) and all(
+        db.execute("SELECT 1 FROM scopes WHERE root=? AND device=? AND state='COMPLETE' AND errors=0",
+                   (str(root),device)).fetchone() is not None
+        and db.execute("SELECT 1 FROM dirs WHERE root=? LIMIT 1",(str(root),)).fetchone() is None
+        and autopilot.scope_is_shallow(db,root)==shallow
+        for root,shallow in plan.items())
+
+
 def scan_volume(db, role, *, max_files, max_seconds):
     medium = mounted_identity(role)
     if medium is None:
         return {'role':role,'state':'IDENTITY_UNCONFIRMED','indexed':0}
     mount, uuid, device = medium
-    roots = disjoint_roots(mount, set(map(Path,autopilot.DEFAULT_ROOTS)))
-    existing = [Path(row[0]) for row in db.execute('SELECT root FROM scopes')]
-    if any(root != old and (root.is_relative_to(old) or old.is_relative_to(root))
-           for root in roots for old in existing):
+    try:
+        plan=scope_plan(mount,autopilot.DEFAULT_ROOTS,device)
+    except (OSError,ValueError):
+        return {'role':role,'state':'SCOPE_PLAN_UNAVAILABLE','indexed':0}
+    roots=sorted(plan)
+    # Only direct-file ancestors may coexist with a descendant. Never
+    # silently change an established scope's mode or overwrite its rows.
+    if not plan_compatible(db,plan):
         return {'role':role,'state':'SCOPE_OVERLAP','indexed':0}
     if mounted_identity(role) != medium:
         return {'role':role,'state':'IDENTITY_CHANGED','indexed':0}
     result=autopilot.scan(db, list(map(str,roots)), max_files=max_files,
-                          max_seconds=max_seconds, rescan_days=30)
+                          max_seconds=max_seconds, rescan_days=30,
+                          shallow_roots=[str(root) for root in roots if plan[root]])
     current=set(map(str,roots))
     scope_counts={}
     total=0
@@ -93,7 +139,13 @@ def scan_volume(db, role, *, max_files, max_seconds):
         errors+=read_errors
         total+=db.execute('SELECT count(*) FROM files WHERE root=? AND generation=?',(path,generation)).fetchone()[0]
     identity_state='OK' if mounted_identity(role)==medium else 'IDENTITY_CHANGED'
+    try:
+        stable=identity_state=='OK' and scope_plan(mount,autopilot.DEFAULT_ROOTS,device)==plan
+    except (OSError,ValueError):
+        stable=False
+    complete=stable and not result['warnings'] and coverage_complete(db,plan,device)
     return {'role':role,'state':identity_state,'uuid':uuid,'indexed':result['new_metadata_entries'],
+            'coverage_complete':complete,'direct_file_scopes':sum(plan.values()),
             'catalog_files':total,'scope_counts':scope_counts,'planned_scopes':len(roots),
             'scan_warnings':len(result['warnings']),'metadata_errors':errors}
 
