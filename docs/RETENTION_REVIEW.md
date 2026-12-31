@@ -96,3 +96,7 @@ A missing or inconsistent completion or an unreadable journal holds the
 cache job for reconciliation. Never replay a pending deletion. The job
 cannot remove raw database exports, source files, CAS objects or cloud data.
 Any future storage cutover requires a fresh snapshot of the changed store.
+
+## Inventory freshness after external moves
+
+The existing internal-volume inventory may restart a completed small scope (at most 10,000 indexed files) before its ordinary interval when its direct root modification timestamp is newer than its last successful scan and at least six hours have elapsed. Scope generation and existing resume, device identity, traversal and work limits remain unchanged. No early refresh of protected USB volumes, incomplete or in-progress scopes, or large scopes. Nested changes not reflected at the root are still handled by the normal periodic inventory. This is a metadata scheduling hint only; no file movement, removal, or keeper/deletion authority is inferred.

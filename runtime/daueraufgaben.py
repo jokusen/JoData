@@ -143,8 +143,17 @@ def roots_for(db, role, mount, device):
 def rebind_scopes(db, role, medium):
     """Retain cursors when a confirmed physical volume gets a new dev_t."""
     mount, _, device = medium
-    planned = (list(map(Path, NVME_DATA_ROOTS)) if role == NVME
-               else media_catalog.disjoint_roots(mount, set(map(Path, autopilot.DEFAULT_ROOTS))))
+    try:
+        if role == NVME:
+            planned=list(map(Path,NVME_DATA_ROOTS))
+        else:
+            plan=media_catalog.scope_plan(mount,autopilot.DEFAULT_ROOTS,device)
+            if not media_catalog.plan_compatible(db,plan):
+                # Let scan_volume report the scope conflict without rebinding.
+                return True
+            planned=list(plan)
+    except (OSError,ValueError):
+        return False
     if role == "Toshiba_SATA":
         planned.append(Path(autopilot.DEFAULT_ROOTS[3]))
     if mounted(role) != medium:
@@ -163,7 +172,7 @@ def inventory(db, role, medium):
     if not rebind_scopes(db, role, medium):
         return "WAIT_MEDIA", {}
     if role == NVME:
-        outcome = autopilot.scan(db, NVME_DATA_ROOTS, max_files=3000, max_seconds=12)
+        outcome = autopilot.scan(db, NVME_DATA_ROOTS, max_files=3000, max_seconds=12, refresh_changed=True)
         progress = {"new_metadata_entries": outcome["new_metadata_entries"],
                     "warnings": len(outcome["warnings"])}
     else:
@@ -171,10 +180,10 @@ def inventory(db, role, medium):
         budget = 45 if role == "WD20EARX_USB" else 12
         progress = media_catalog.scan_volume(db, role, max_files=3000, max_seconds=budget)
         if role == "Toshiba_SATA" and progress["state"] == "OK":
-            extra = autopilot.scan(db, autopilot.DEFAULT_ROOTS[3:], max_files=500, max_seconds=3)
+            extra = autopilot.scan(db, autopilot.DEFAULT_ROOTS[3:], max_files=500, max_seconds=3, refresh_changed=True)
             progress["indexed"] += extra["new_metadata_entries"]
         if progress["state"] != "OK":
-            return "WAIT_PROOF" if progress["state"] == "SCOPE_OVERLAP" else "WAIT_MEDIA", progress
+            return "WAIT_PROOF" if progress["state"] in ("SCOPE_OVERLAP","SCOPE_PLAN_UNAVAILABLE") else "WAIT_MEDIA", progress
     roots = roots_for(db, role, mount, device)
     # Existing trash scopes are part of the inventory only; content readers skip them.
     if role != NVME:
@@ -195,6 +204,8 @@ def inventory(db, role, medium):
     progress.update(counts)
     if mounted(role) != medium:
         return "WAIT_MEDIA", progress
+    if role != NVME and not progress.get("coverage_complete",False):
+        return ("WAIT_PROOF" if counts["scopes_partial"] or progress["scan_warnings"] else "CONTINUE"), progress
     pending = (counts["pending_directories"] or
                (role != NVME and len(roots) < progress["planned_scopes"]))
     return ("CONTINUE" if pending else "DONE"), progress
@@ -495,15 +506,25 @@ def duplicate_plan(db, progress=None):
     # threshold gates duplicate review.
     focus = None
     scope_versions = db.execute("SELECT root,generation,state,device FROM scopes ORDER BY root").fetchall()
-    hash_version = db.execute("SELECT max(full_checked_utc) FROM space_hash_evidence").fetchone()[0]
+    # Advisory revision of the catalog inputs, not evidence of deletion
+    # authority or proof that the underlying filesystem is unchanged.
+    hash_version = db.execute("SELECT count(full_sha256),max(full_checked_utc) FROM space_hash_evidence").fetchone()
     signature = [[(role,str(mount),uuid,device) for role,(mount,uuid,device) in sorted(live.items())],
-                 scope_versions, hash_version, DUPLICATE_PLAN_VERSION]
+                 sorted(roots.items()), scope_versions, hash_version, DUPLICATE_PLAN_VERSION]
     signature = hashlib.sha256(json.dumps(signature,ensure_ascii=True).encode()).hexdigest()
     if (progress.get("sweep_reached_end") is True
-            and signature == progress.get("input_signature")
+            and signature == progress.get("input_signature") == progress.get("sweep_input_signature")
+            and progress.get("sweep_input_changed") is False
             and time.time() - progress.get("validated_at",0) < 86400
             and (autopilot.REPORTS/"dubletten_dauerbetrieb.json").is_file()):
         return "DONE", {**progress,"cache_reused":True}
+    # Old progress has no sweep provenance. Do not treat a partial legacy
+    # cursor as the start of a new, complete sweep. Reset only once.
+    if (progress.get("next_phase") == "sweep" and progress.get("next_group_cursor") is not None
+            and not (isinstance(progress.get("sweep_input_signature"),str)
+                     and re.fullmatch(r"[0-9a-f]{64}",progress["sweep_input_signature"])
+                     and type(progress.get("sweep_input_changed")) is bool)):
+        progress = {}
     placeholders = ",".join("?" for _ in roots)
     current = f"""FROM space_hash_evidence h
         JOIN files f ON f.path=h.path AND f.root=h.root AND f.size=h.size AND f.mtime_ns=h.mtime_ns
@@ -511,6 +532,16 @@ def duplicate_plan(db, progress=None):
         WHERE h.root IN ({placeholders}) AND h.full_sha256 IS NOT NULL
           AND h.full_checked_utc>=datetime('now','-30 days')"""
     phase, cursor, rows = duplicate_group_page(db,current,roots,progress)
+    # A priority page is not part of the complete keyset sweep. Preserve the
+    # first sweep signature and a sticky change flag while continuing its
+    # bounded pages. Continuous inventory updates cannot starve the cursor.
+    if phase == "sweep" and cursor is not None:
+        sweep_signature = progress["sweep_input_signature"]
+        sweep_changed = (progress["sweep_input_changed"] or sweep_signature != signature
+                         or progress.get("input_signature") != signature)
+    else:
+        sweep_signature = signature if phase == "sweep" else None
+        sweep_changed = False
     confirmed = []
     observations = {}
     processed = 0
@@ -560,6 +591,12 @@ def duplicate_plan(db, progress=None):
                     role = entry["role"]
                     two_keeper_totals[role] = two_keeper_totals.get(role, 0) + entry["allocated_bytes"]
     page = duplicate_next_page(phase,cursor,rows,processed)
+    # The physical end of a changed sweep is not a complete review of the
+    # latest catalog. Keep the next priority/sweep transition but do not
+    # advertise completion or permit the 24-hour cache in that case.
+    if page["sweep_reached_end"] and sweep_changed:
+        page["sweep_reached_end"] = False
+    page.update(sweep_input_signature=sweep_signature, sweep_input_changed=sweep_changed)
     batches = duplicate_review_batches(confirmed, live)
     retention = retention_catalog.review_page(confirmed, live,
         source_roles=REVIEW_SOURCE_ROLES, keeper_roles=REVIEW_KEEPER_ROLES,
@@ -702,6 +739,12 @@ def migration(db):
         complete = bool(roots) and all(db.execute(
             "SELECT state FROM scopes WHERE root=?", (entry,)).fetchone()[0] == "COMPLETE"
             for entry in roots)
+        if role != NVME:
+            try:
+                complete=complete and media_catalog.coverage_complete(
+                    db,media_catalog.scope_plan(root,autopilot.DEFAULT_ROOTS,device),device)
+            except (OSError,ValueError):
+                complete=False
         other_targets = [target["approved_write_bytes"] for name, target in qualified.items()
                          if name != role and live[name][2] != device and target["new_backup_target_approved"]]
         other_usable = sum(other_targets)

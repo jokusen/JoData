@@ -36,6 +36,11 @@ def digest(value):return hashlib.sha256(json.dumps(value,ensure_ascii=True,sort_
 def inventory(rootset,deadline,*,skip_dirs,suffixes,max_files,max_file,small_file):
     found=[];large=0;skipped=0;rootset=list(rootset)
     need(bool(rootset),"NO_REFERENCE_ROOTS")
+    # Reject overlapping scope definitions instead of double-counting or
+    # accepting conflicting ownership. Do this before any inventory reads.
+    normalized=[Path(os.path.abspath(root)) for root in rootset]
+    need(not any(a.is_relative_to(b) or b.is_relative_to(a)
+                 for i,a in enumerate(normalized) for b in normalized[i+1:]),"REFERENCE_ROOT_OVERLAP")
     def error(e):raise e
     for root in rootset:
         need(no_link_dir(root),"REFERENCE_ROOT_LINK")
@@ -78,6 +83,12 @@ def match_file(row,patterns,deadline=None,*,chunk,max_file):
     decoder=codecs.getincrementaldecoder("utf-8")(errors="replace")
     overlap=max((len(needle) for needle in patterns),default=1)-1
     tail="";found=set();size=0
+    # Raw substring scanning alone misses escaped JSON strings. Bound the
+    # additional structured decoding; an unsupported large/invalid escaped
+    # JSON document is not a negative reference proof.
+    json_file=path.suffix.lower()==".json"
+    json_limit=2*1024**2
+    json_bytes=bytearray();escaped=False
     def scan(value):
         nonlocal tail
         text=tail+value.casefold()
@@ -95,8 +106,25 @@ def match_file(row,patterns,deadline=None,*,chunk,max_file):
             if not raw:break
             size+=len(raw)
             need(size<=ident[2] and size<=max_file,"REFERENCE_CHANGED")
+            if json_file:
+                escaped=escaped or b"\\" in raw
+                if size<=json_limit:json_bytes.extend(raw)
             scan(decoder.decode(raw,final=False))
         scan(decoder.decode(b"",final=True))
+        if json_file and escaped:
+            need(size<=json_limit,"REFERENCE_JSON_ESCAPE_LIMIT")
+            try:value=json.loads(json_bytes.decode("utf-8"), object_pairs_hook=lambda pairs: [item for pair in pairs for item in pair])
+            except (ValueError,UnicodeError,RecursionError):raise ValueError("REFERENCE_JSON_ESCAPE_INVALID") from None
+            stack=[value]
+            while stack:
+                if deadline is not None and time.monotonic()>=deadline:raise TimeoutError("REFERENCE_TIME")
+                value=stack.pop()
+                if isinstance(value,str):
+                    # No cross-string matches; the raw scan is kept separately.
+                    need(not any(0xd800<=ord(c)<=0xdfff for c in value),"REFERENCE_JSON_ESCAPE_INVALID")
+                    tail="";scan(value)
+                elif isinstance(value,list):stack.extend(value)
+                elif isinstance(value,dict):stack.extend(value.keys());stack.extend(value.values())
         need(size==ident[2] and fp(os.fstat(f.fileno()))==ident,"REFERENCE_CHANGED")
     need(fp(path.lstat())==ident,"REFERENCE_CHANGED")
     return found
@@ -105,10 +133,11 @@ def match_file(row,patterns,deadline=None,*,chunk,max_file):
 def mixxx(p,patterns,deadline):
     p=Path(p)
     need(no_link_dir(p.parent) and stat.S_ISREG(p.lstat().st_mode),"MIXXX_IDENTITY")
-    def db_identity():
-        return [fp(q.lstat()) if q.exists() else None for q in (p,Path(str(p)+"-wal"))]
-    before=db_identity();found=set();count=0
-    with closing(sqlite3.connect(p.as_uri()+"?mode=ro",uri=True,timeout=1)) as db:
+    before=db_identity(p);found=set();count=0
+    # Immutable read cannot create WAL/SHM sidecars. A database with any
+    # active/leftover journal is conservatively unavailable for this proof.
+    need(before[1] is None,"MIXXX_WAL_UNSUPPORTED")
+    with closing(sqlite3.connect(p.as_uri()+"?mode=ro&immutable=1",uri=True,timeout=1)) as db:
         db.execute("pragma query_only=ON")
         db.set_progress_handler(lambda:int(time.monotonic()>=deadline),1000)
         for (location,) in db.execute("SELECT location FROM track_locations"):
@@ -117,7 +146,7 @@ def mixxx(p,patterns,deadline):
             if isinstance(location,str):
                 for v in (location.casefold(),Path(location).name.casefold()):
                     found.update(patterns.get(v,()))
-    need(db_identity()==before,"MIXXX_CHANGED")
+    need(db_identity(p)==before,"MIXXX_CHANGED")
     return found,count
 
 
@@ -172,8 +201,12 @@ def db_identity(p):
         except FileNotFoundError:return None
         need(stat.S_ISREG(s.st_mode),"MIXXX_IDENTITY")
         return fp(s)
+    # A rollback journal or shared-memory file can indicate a transaction
+    # or WAL state that an immutable reader must not silently ignore.
+    need(not any(os.path.lexists(Path(str(p)+suffix)) for suffix in ("-journal","-shm")),"MIXXX_SIDECAR_UNSUPPORTED")
     identity=[optional(q) for q in (p,Path(str(p)+"-wal"))]
     need(identity[0] is not None,"MIXXX_MISSING")
+    need(identity[1] is None,"MIXXX_WAL_UNSUPPORTED")
     return identity
 
 

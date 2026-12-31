@@ -12,6 +12,9 @@ def register(reports, manifest, pin, *, validate, target_path, max_manifest_byte
         if len(raw)>max_manifest_bytes:
             raise ValueError("Manifest zu groß")
     validate(raw, pin)
+    envelope=json.dumps({"pin":pin,"manifest":raw.decode("utf-8")},ensure_ascii=False).encode("utf-8")
+    if len(envelope)>2*max_manifest_bytes+4464:
+        raise ValueError("Freigabeumschlag zu groß")
     target = target_path(reports)
     target.parent.mkdir(mode=0o700, exist_ok=True)
     if not no_link_dir(target.parent):
@@ -19,9 +22,9 @@ def register(reports, manifest, pin, *, validate, target_path, max_manifest_byte
     temp=None
     try:
         with tempfile.NamedTemporaryFile(
-                mode="w", encoding="utf-8", dir=target.parent, prefix=".freigabe-", delete=False) as stream:
+                mode="wb", dir=target.parent, prefix=".freigabe-", delete=False) as stream:
             temp=stream.name
-            json.dump({"pin": pin, "manifest": raw.decode("utf-8")}, stream)
+            stream.write(envelope)
             stream.flush()
             os.fsync(stream.fileno())
             os.link(temp, target, follow_symlinks=False)
@@ -41,11 +44,17 @@ def read_envelope(path, *, max_manifest_bytes=32768):
         if (not stat.S_ISREG(ifile.st_mode) or ifile.st_uid != os.getuid()
                 or ifile.st_mode & 0o077 or ifile.st_size > 2*max_manifest_bytes+4464):
             raise ValueError("Lokale Freigabedatei ungeschützt")
-        envelope = json.load(stream)
+        raw=stream.read(2*max_manifest_bytes+4465)
+        if len(raw)>2*max_manifest_bytes+4464:
+            raise ValueError("Lokale Freigabedatei ungeschützt")
+        envelope=json.loads(raw)
     if (not isinstance(envelope, dict) or set(envelope) != {"pin", "manifest"}
             or any(not isinstance(value, str) for value in envelope.values())):
         raise ValueError("Ungültige lokale Freigabedatei")
-    return envelope["pin"], envelope["manifest"].encode("utf-8")
+    manifest=envelope["manifest"].encode("utf-8")
+    if len(manifest)>max_manifest_bytes:
+        raise ValueError("Manifest zu groß")
+    return envelope["pin"], manifest
 
 def read_private(path,max_bytes):
     with os.fdopen(os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK),"rb") as f:

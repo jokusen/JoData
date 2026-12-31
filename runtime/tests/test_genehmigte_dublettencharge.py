@@ -177,3 +177,24 @@ class BatchTests(unittest.TestCase):
         with patch.object(b,"references",side_effect=lambda entries,deadline:{e["source"] for e in entries}) as scan:
             b.execute(self.reports,None,healthy,{"next_index":9,"manifest_sha256":"b"*64})
             self.assertEqual(scan.call_args.args[0],rows[:8])
+
+    def test_prepare_rejects_frozen_drift(self):
+        e=self.row();base={k:v for k,v in e.items() if k!="fingerprints"}
+        p=self.reports/"dubletten_dauerbetrieb.json"
+        p.write_text(json.dumps({"updated":"now","review_batches":[{"entries":[base]}]}));p.chmod(0o600)
+        b.freeze(self.reports)
+        state=self.reports/"Dubletten_Gesamtpruefung_Fortschritt.json"
+        state.write_text(json.dumps({"frozen_pin":"0"*64,"cursor":0,"verified":[],"blocked":{}}));state.chmod(0o600)
+        with self.assertRaisesRegex(ValueError,"FROZEN_DRIFT"):
+            b.prepare(self.reports,{},lambda _:None)
+
+    def test_prepare_rejects_out_of_range_reference_cursor(self):
+        e=self.row();base={k:v for k,v in e.items() if k!="fingerprints"}
+        p=self.reports/"dubletten_dauerbetrieb.json"
+        p.write_text(json.dumps({"updated":"now","review_batches":[{"entries":[base]}]}));p.chmod(0o600)
+        b.freeze(self.reports)
+        frozen_pin=hashlib.sha256(b.read_private(b.frozen_path(self.reports))).hexdigest()
+        state=self.reports/"Dubletten_Gesamtpruefung_Fortschritt.json"
+        state.write_text(json.dumps({"frozen_pin":frozen_pin,"cursor":1,"verified":[e],"blocked":{},"reference_cursor":2}));state.chmod(0o600)
+        with self.assertRaisesRegex(ValueError,"REFERENCE_CURSOR"):
+            b.prepare(self.reports,{},lambda _:None)

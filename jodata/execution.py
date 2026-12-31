@@ -39,11 +39,21 @@ def execute(reports,mounted,health,progress=None,*,adapter):
     total=0;done=0;waiting=Counter();pending=[]
     for i,e in enumerate(entries):
         attempt_pin,receipt=adapter.effective_journal(reports,pin,i,recovery)
-        if receipt.exists() or receipt.is_symlink():
-            events=[json.loads(line) for line in adapter.read_private(receipt,8192).splitlines()]
-            if (len(events)==2 and events[0]["event"]=="INTENT" and events[1]["event"]=="REMOVED"
-                    and all(x.get("manifest_sha256")==attempt_pin and x.get("index")==i for x in events)
-                    and events[1].get("allocated_bytes")==e["allocated_bytes"]):
+        # Only the approved journal directory is durably synced below. A
+        # different parent is never an authorized receipt location.
+        if receipt.parent != folder:
+            waiting["INTERRUPTED_RECEIPT"]+=1
+            continue
+        if os.path.lexists(receipt):
+            try:
+                journal=adapter.read_private(receipt,8192)
+                events=[json.loads(line) for line in journal.split(b"\n")[:-1]] if journal.endswith(b"\n") else []
+            except (OSError,ValueError,TypeError,UnicodeError):
+                events=[]
+            if (len(events)==2 and all(isinstance(x,dict) for x in events)
+                    and events[0].get("event")=="INTENT" and events[1].get("event")=="REMOVED"
+                    and all(x.get("manifest_sha256")==attempt_pin and type(x.get("index")) is int and x["index"]==i for x in events)
+                    and type(events[1].get("allocated_bytes")) is int and events[1]["allocated_bytes"]==e["allocated_bytes"]):
                 done+=1;total+=events[1]["allocated_bytes"]
             else:
                 waiting["INTERRUPTED_RECEIPT"]+=1

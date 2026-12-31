@@ -7,7 +7,7 @@ def duplicate_group_page(db, current, roots, progress, *, limit=240):
     """Bounded priority pass, then keyset sweep of all current exact hash groups.
     This is planning only; a cursor is never evidence of deletion authority.
     """
-    if not 1 <= limit <= 240:
+    if type(limit) is not int or not 1 <= limit <= 240:
         raise ValueError("DUPLICATE_PAGE_LIMIT")
     phase = progress.get("next_phase", "priority")
     cursor = progress.get("next_group_cursor")
@@ -35,7 +35,7 @@ def duplicate_group_page(db, current, roots, progress, *, limit=240):
 
 def duplicate_next_page(phase, cursor, rows, processed, *, limit=240):
     """Advance only across groups whose bounded review has finished."""
-    if not 0 <= processed <= len(rows):
+    if type(processed) is not int or not 0 <= processed <= len(rows):
         raise ValueError("DUPLICATE_PAGE_PROGRESS")
     if phase == "priority":
         return {"next_phase":"sweep", "next_group_cursor":None,
