@@ -199,6 +199,169 @@ class BackupVerifyTests(unittest.TestCase):
         self.assertFalse(json.loads((self.reports/"schutzkopien_stichprobe.json").read_text())
                          ["backup_approved"])
 
+    def test_proof_existing_budget_and_offline_media(self):
+        src=self.base/"wd";internal=self.base/"toshiba";usb=self.base/"usb"
+        for p in (src,internal,usb):p.mkdir()
+        media=self.media(src,internal,usb)
+        entry={"source":str(src/"a.db"),"destinations":{
+            "Toshiba_SATA":str(internal/"a.db"),"WD20EARX_USB":str(usb/"a.db")},
+            "sha256":"a"*64,"bytes":10}
+        deadline=__import__('time').monotonic()+10
+        res_budget=b.proof_existing(entry,media,deadline,29)
+        self.assertEqual("BUDGET_SKIPPED",res_budget["status"])
+        self.assertEqual(0,res_budget["bytes_read"])
+        oversized=dict(entry,bytes=b.MAX_SINGLE+1)
+        res_big=b.proof_existing(oversized,media,deadline,b.MAX_SINGLE*10)
+        self.assertEqual("BUDGET_SKIPPED",res_big["status"])
+        incomplete={k:v for k,v in media.items() if k!="WD20EARX_USB"}
+        res_off=b.proof_existing(entry,incomplete,deadline,1024)
+        self.assertEqual("MEDIA_OFFLINE_OR_UUID_CHANGED",res_off["status"])
+        self.assertEqual(0,res_off["bytes_read"])
+
+    def test_proof_existing_timeout_tracks_partial_bytes_read(self):
+        src=self.base/"wd";internal=self.base/"toshiba";usb=self.base/"usb"
+        for p in (src,internal,usb):p.mkdir()
+        media=self.media(src,internal,usb)
+        entry={"source":str(src/"a.db"),"destinations":{
+            "Toshiba_SATA":str(internal/"a.db"),"WD20EARX_USB":str(usb/"a.db")},
+            "sha256":"a"*64,"bytes":16}
+        calls=0
+        def flaky_digest(path,root,size,deadline,device):
+            nonlocal calls
+            calls+=1
+            if calls==2:
+                raise TimeoutError("deadline")
+            return ("a"*64,(1,2,16,0,0))
+        with patch.object(b,"checked_digest",side_effect=flaky_digest):
+            res=b.proof_existing(entry,media,__import__('time').monotonic()+10,1024)
+        self.assertEqual("NOT_VERIFIED_TimeoutError",res["status"])
+        self.assertEqual(16,res["bytes_read"])
+
+    def test_manifest_filters_invalid_entries_and_normalizes_sha256(self):
+        src=self.base/"wd";internal=self.base/"to";usb=self.base/"us"
+        for x in (src,internal,usb):x.mkdir()
+        filename=next(iter(b.MANIFESTS))
+        valid={"WD30_RO":{"root":str(src)},
+               "Toshiba_SATA":{"root":str(internal)},
+               "WD20EARX_USB":{"root":str(usb)}}
+        payload={
+            "state":b.MANIFESTS[filename],
+            "source":str(src),
+            "destinations":{"Toshiba_SATA":str(internal),"WD20EARX_USB":str(usb)},
+            "sha256_manifest":[
+                {"relative_path":"../escape","bytes":10,"sha256":"a"*64},
+                {"relative_path":"zero.db","bytes":0,"sha256":"a"*64},
+                {"relative_path":"huge.db","bytes":b.MAX_SINGLE+1,"sha256":"a"*64},
+                {"relative_path":"badhex.db","bytes":10,"sha256":"g"*64},
+                {"relative_path":"short.db","bytes":10,"sha256":"a"*63},
+                {"relative_path":"sub/ok.db","bytes":10,"sha256":"A"*64},
+            ],
+        }
+        (self.reports/filename).write_text(json.dumps(payload),encoding="utf-8")
+        records=b.manifest_records(reports=self.reports,verified=valid)
+        self.assertEqual(1,len(records))
+        self.assertEqual("a"*64,records[0]["sha256"])
+        self.assertEqual(str(src/"sub/ok.db"),records[0]["source"])
+        (self.reports/filename).write_text("{invalid json",encoding="utf-8")
+        self.assertEqual([],b.manifest_records(reports=self.reports,verified=valid))
+
+    def test_temp_restore_eligibility_and_dir_guards(self):
+        internal=self.base/"toshiba"
+        internal.mkdir()
+        target=internal/"x.db"
+        target.write_bytes(b"DATA")
+        entry={"source":str(self.root/"x.db"),
+               "destinations":{"Toshiba_SATA":str(target),"SanDisk_RO":str(target)},
+               "bytes":4,"sha256":hashlib.sha256(b"DATA").hexdigest()}
+        deadline=__import__('time').monotonic()+10
+        sandisk={"SanDisk_RO":{"root":str(internal),"device":internal.stat().st_dev+5,"read_only":False}}
+        self.assertEqual("RESTORE_NOT_ELIGIBLE",
+            b.temp_restore_from_toshiba(entry,sandisk,deadline,reports=self.reports,
+                                        source_role="SanDisk_RO")["status"])
+        media={"Toshiba_SATA":{"root":str(internal),"device":internal.stat().st_dev+5}}
+        self.assertEqual("RESTORE_NOT_ELIGIBLE",
+            b.temp_restore_from_toshiba(entry,media,deadline,reports=self.reports,
+                                        source_role="WD20EARX_USB")["status"])
+        self.assertEqual("RESTORE_NOT_ELIGIBLE",
+            b.temp_restore_from_toshiba(dict(entry,bytes=0),media,deadline,
+                                        reports=self.reports)["status"])
+        self.assertEqual("RESTORE_NOT_ELIGIBLE",
+            b.temp_restore_from_toshiba(entry,media,deadline,reports=self.reports,
+                                        max_size_bytes=8*1024*1024+1)["status"])
+        open_dir=self.base/"open_reports"
+        open_dir.mkdir(mode=0o755)
+        open_dir.chmod(0o755)
+        self.assertEqual("RESTORE_MEDIA_SEPARATION_FAILED",
+            b.temp_restore_from_toshiba(entry,media,deadline,reports=open_dir)["status"])
+        link_dir=self.base/"link_reports"
+        link_dir.symlink_to(self.reports)
+        self.assertEqual("RESTORE_PRIVATE_DIR_UNAVAILABLE",
+            b.temp_restore_from_toshiba(entry,media,deadline,reports=link_dir)["status"])
+        outside_entry=dict(entry,destinations={"Toshiba_SATA":str(self.base/"outside.db")})
+        self.assertEqual("RESTORE_SOURCE_REJECTED",
+            b.temp_restore_from_toshiba(outside_entry,media,deadline,
+                                        reports=self.reports)["status"])
+
+    def test_temp_restore_rejects_expired_deadline_and_size_change(self):
+        internal=self.base/"toshiba"
+        internal.mkdir()
+        target=internal/"x.db"
+        target.write_bytes(b"ABCD")
+        media={"Toshiba_SATA":{"root":str(internal),
+               "device":internal.stat().st_dev+15,"uuid":"test"}}
+        entry={"source":str(self.root/"x.db"),
+               "destinations":{"Toshiba_SATA":str(target)},
+               "bytes":4,"sha256":hashlib.sha256(b"ABCD").hexdigest()}
+        from enrich import open_checked as real_open
+        def mocked_open(root,path,device,size,mtime):
+            return real_open(root,path,internal.stat().st_dev,size,mtime)
+        with patch.object(b.enrich,"open_checked",side_effect=mocked_open):
+            res_timeout=b.temp_restore_from_toshiba(
+                entry,media,__import__('time').monotonic()-1,reports=self.reports)
+            self.assertEqual("RESTORE_NOT_VERIFIED_TimeoutError",res_timeout["status"])
+            self.assertEqual(0,res_timeout["bytes"])
+            res_size=b.temp_restore_from_toshiba(
+                dict(entry,bytes=5),media,__import__('time').monotonic()+10,
+                reports=self.reports)
+            self.assertEqual("RESTORE_NOT_VERIFIED_ValueError",res_size["status"])
+
+    def test_audit_rejects_invalid_bounds(self):
+        for kwargs in (
+            {"max_current":-1},
+            {"max_current":13},
+            {"max_archives":5},
+            {"seconds":0},
+            {"seconds":61},
+            {"budget_bytes":0},
+            {"budget_bytes":96*1024*1024+1},
+        ):
+            with self.assertRaises(ValueError):
+                b.audit(self.db,reports=self.reports,media={},**kwargs)
+
+    def test_no_link_dir_rejects_relative_and_symlink_paths(self):
+        self.assertFalse(b.no_link_dir("relative/path"))
+        real_dir=self.base/"real_dir"
+        real_dir.mkdir()
+        self.assertTrue(b.no_link_dir(str(real_dir)))
+        link_dir=self.base/"sym_dir"
+        link_dir.symlink_to(real_dir)
+        self.assertFalse(b.no_link_dir(str(link_dir)))
+
+    def test_report_escapes_html_in_filenames_and_statuses(self):
+        report={
+            "generated_utc":"2026-01-01T00:00:00+00:00",
+            "policy":b.GUARD,
+            "current_p0_checked":[{"source":"/x/<script>.db","status":"<bad>"}],
+            "archived_p0_samples":[],
+            "counts":{"current":{},"archive":{}},
+            "backup_approved":False,
+        }
+        b.write_report(report,self.reports)
+        page=(self.reports/"schutzkopien_stichprobe.html").read_text(encoding="utf-8")
+        self.assertNotIn("<script>",page)
+        self.assertIn("&lt;script&gt;.db",page)
+        self.assertIn("&lt;bad&gt;",page)
+
 
 if __name__=="__main__":
     unittest.main()

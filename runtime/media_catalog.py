@@ -127,7 +127,8 @@ def scan_volume(db, role, *, max_files, max_seconds):
         return {'role':role,'state':'IDENTITY_CHANGED','indexed':0}
     result=autopilot.scan(db, list(map(str,roots)), max_files=max_files,
                           max_seconds=max_seconds, rescan_days=30,
-                          shallow_roots=[str(root) for root in roots if plan[root]])
+                          shallow_roots=[str(root) for root in roots if plan[root]],
+                          refresh_changed=role in {"Toshiba_SATA","WD1003"})
     current=set(map(str,roots))
     scope_counts={}
     total=0

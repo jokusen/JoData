@@ -41,6 +41,77 @@ class AutoPilotSafetyTests(unittest.TestCase):
         self.assertEqual(7,status["roots"][0]["files"])
         self.assertEqual(before,{p.name:p.read_bytes() for p in nested.iterdir()})
 
+    def _finished_scope(self, hours=8):
+        from datetime import datetime, timedelta, timezone
+        from time import time
+        (self.root/"before.txt").write_text("data")
+        autopilot.scan(self.db,[str(self.root)])
+        finished=datetime.now(timezone.utc)-timedelta(hours=hours)
+        self.db.execute("UPDATE scopes SET finished=?",(finished.isoformat(),))
+        self.db.commit()
+        os.utime(self.root,(finished.timestamp()-1,finished.timestamp()-1))
+        return finished
+
+    def test_changed_small_scope_refreshes_moved_file_without_touching_data(self):
+        self._finished_scope()
+        old=self.root/"before.txt";new=self.root/"renamed.txt"
+        old.rename(new)
+        first=autopilot.scan(self.db,[str(self.root)],refresh_changed=True)
+        self.assertEqual(first["new_metadata_entries"],1)
+        self.assertEqual(self.db.execute("SELECT generation,state FROM scopes").fetchone(),(2,"COMPLETE"))
+        self.assertEqual(self.db.execute("SELECT path,generation FROM files").fetchall(),[(str(new),2)])
+        self.assertEqual(new.read_text(),"data")
+        self.assertFalse(old.exists())
+        self.assertEqual(autopilot.scan(self.db,[str(self.root)],refresh_changed=True)["new_metadata_entries"],0)
+
+    def test_early_refresh_only_for_opted_in_scans(self):
+        self._finished_scope()
+        (self.root/"new.txt").write_text("new")
+        self.assertEqual(autopilot.scan(self.db,[str(self.root)])["new_metadata_entries"],0)
+        self.assertEqual(self.db.execute("SELECT generation FROM scopes").fetchone()[0],1)
+
+    def test_recent_and_unchanged_scopes_not_restarted(self):
+        self._finished_scope(hours=1)
+        (self.root/"new.txt").write_text("new")
+        self.assertEqual(autopilot.scan(self.db,[str(self.root)],refresh_changed=True)["new_metadata_entries"],0)
+        from datetime import datetime,timedelta,timezone
+        older=datetime.now(timezone.utc)-timedelta(hours=8)
+        self.db.execute("UPDATE scopes SET finished=?",(older.isoformat(),))
+        self.db.commit()
+        os.utime(self.root,(older.timestamp()-1,older.timestamp()-1))
+        self.assertEqual(autopilot.scan(self.db,[str(self.root)],refresh_changed=True)["new_metadata_entries"],0)
+        self.assertEqual(self.db.execute("SELECT generation FROM scopes").fetchone()[0],1)
+
+    def test_large_scope_waits_for_normal_rescan(self):
+        self._finished_scope()
+        (self.root/"new.txt").write_text("new")
+        with patch.object(autopilot,"EARLY_REFRESH_MAX_FILES",0):
+            self.assertEqual(autopilot.scan(self.db,[str(self.root)],refresh_changed=True)["new_metadata_entries"],0)
+        self.assertEqual(self.db.execute("SELECT generation FROM scopes").fetchone()[0],1)
+
+    def test_partial_and_future_timestamp_not_used_for_early_refresh(self):
+        from time import time
+        self._finished_scope()
+        (self.root/"new.txt").write_text("new")
+        self.db.execute("UPDATE scopes SET state='PARTIAL',errors=1")
+        self.db.commit()
+        self.assertEqual(autopilot.scan(self.db,[str(self.root)],refresh_changed=True)["new_metadata_entries"],0)
+        self.db.execute("UPDATE scopes SET state='COMPLETE',errors=0")
+        self.db.commit()
+        os.utime(self.root,(time()+3600,time()+3600))
+        self.assertEqual(autopilot.scan(self.db,[str(self.root)],refresh_changed=True)["new_metadata_entries"],0)
+        self.assertEqual(self.db.execute("SELECT generation FROM scopes").fetchone()[0],1)
+
+    def test_early_refresh_retains_in_progress_generation(self):
+        self._finished_scope()
+        for i in range(5):(self.root/f"new{i}.txt").write_text("new")
+        autopilot.scan(self.db,[str(self.root)],max_files=1,refresh_changed=True)
+        self.assertEqual(self.db.execute("SELECT generation,state FROM scopes").fetchone(),(2,"SCANNING"))
+        for _ in range(8):
+            autopilot.scan(self.db,[str(self.root)],max_files=1,refresh_changed=True)
+        self.assertEqual(self.db.execute("SELECT generation,state FROM scopes").fetchone(),(2,"COMPLETE"))
+        self.assertEqual(self.db.execute("SELECT count(*) FROM files").fetchone()[0],6)
+
     def test_ignores_links_and_crosses_no_symlink(self):
         (self.root/"yes.txt").write_text("safe")
         (self.root/"outside").symlink_to("/etc",target_is_directory=True)
