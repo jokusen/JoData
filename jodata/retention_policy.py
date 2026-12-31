@@ -153,12 +153,22 @@ def review_batch(candidates):
     if type(candidates) is not tuple or len(candidates) > 256:
         raise ValueError("PAGE_LIMIT")
     assessments = [assess(c) for c in candidates]
-    valid = [c for c in candidates if _valid_candidate(c)]
-    counts = Counter(c.key for c in valid)
-    keeper_keys = {k.key for c in valid for k in c.keepers}
+    # Invalid evidence can still identify a source or a keeper on this page.
+    counts = Counter()
+    keeper_counts = Counter()
+    for c in candidates:
+        if type(c) is not Candidate:
+            continue
+        if _identifier(c.key):
+            counts[c.key] += 1
+        if type(c.keepers) is tuple:
+            keeper_counts.update(
+                k.key for k in c.keepers if type(k) is Keeper and _identifier(k.key))
     return tuple(
         Assessment(Decision.NEEDS_PROOF, "PAGE_IDENTITY_CONFLICT", a.candidate_key)
-        if a.decision is Decision.REVIEW_CANDIDATE
-        and (counts[a.candidate_key] > 1 or a.candidate_key in keeper_keys) else a
-        for a in assessments
+        if a.decision is Decision.REVIEW_CANDIDATE and (
+            counts[c.key] > 1 or c.key in keeper_counts
+            or any(k.key in counts or keeper_counts[k.key] > 1 for k in c.keepers)
+        ) else a
+        for c, a in zip(candidates, assessments)
     )
