@@ -42,12 +42,16 @@ def _device(live, role):
     return value[2] if value[2] >= 0 else None
 
 
-def _valid(row):
+def _valid_path(row):
     return (isinstance(row, dict) and type(row.get("path")) is str
             and 0 < len(row["path"]) <= 4096 and row["path"].startswith("/")
             and not any(c in row["path"] for c in "\0\r\n")
             and ".." not in PurePosixPath(row["path"]).parts
-            and str(PurePosixPath(row["path"])) == row["path"]
+            and str(PurePosixPath(row["path"])) == row["path"])
+
+
+def _valid(row):
+    return (_valid_path(row)
             and type(row.get("role")) is str
             and type(row.get("standalone_link")) is bool
             and type(row.get("allocated_bytes")) is int
@@ -77,14 +81,18 @@ def review_page(groups, live, *, source_roles, keeper_roles, observations=None, 
             continue
         files = group.get("files")
         digest, size = group.get("sha256"), group.get("logical_bytes_each")
-        if (type(digest) is not str or not SHA.fullmatch(digest)
-                or type(size) is not int or not 0 < size < 2**63
-                or type(files) is not list or not 2 <= len(files) <= MAX_FILES
+        # Count usable identities independently, even if other fields are invalid.
+        valid_identity = (type(digest) is str and SHA.fullmatch(digest) is not None
+                          and type(size) is int and 0 < size < 2**63)
+        bounded_files = type(files) is list and len(files) <= MAX_FILES
+        if valid_identity:
+            seen_groups[(digest, size)] += 1
+        if bounded_files:
+            seen_paths.update(row["path"] for row in files if _valid_path(row))
+        if (not valid_identity or not bounded_files or len(files) < 2
                 or not all(_valid(row) for row in files)):
             skipped["INVALID_GROUP"] += 1
             continue
-        seen_groups[(digest, size)] += 1
-        seen_paths.update(row["path"] for row in files)
         choices = []
         hints = {_kind(row["path"]) for row in files}
         kind = hints.pop() if len(hints) == 1 else Kind.UNCLASSIFIED
