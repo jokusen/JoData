@@ -495,15 +495,25 @@ def duplicate_plan(db, progress=None):
     # threshold gates duplicate review.
     focus = None
     scope_versions = db.execute("SELECT root,generation,state,device FROM scopes ORDER BY root").fetchall()
-    hash_version = db.execute("SELECT max(full_checked_utc) FROM space_hash_evidence").fetchone()[0]
+    # Advisory revision of the catalog inputs, not evidence of deletion
+    # authority or proof that the underlying filesystem is unchanged.
+    hash_version = db.execute("SELECT count(full_sha256),max(full_checked_utc) FROM space_hash_evidence").fetchone()
     signature = [[(role,str(mount),uuid,device) for role,(mount,uuid,device) in sorted(live.items())],
-                 scope_versions, hash_version, DUPLICATE_PLAN_VERSION]
+                 sorted(roots.items()), scope_versions, hash_version, DUPLICATE_PLAN_VERSION]
     signature = hashlib.sha256(json.dumps(signature,ensure_ascii=True).encode()).hexdigest()
     if (progress.get("sweep_reached_end") is True
-            and signature == progress.get("input_signature")
+            and signature == progress.get("input_signature") == progress.get("sweep_input_signature")
+            and progress.get("sweep_input_changed") is False
             and time.time() - progress.get("validated_at",0) < 86400
             and (autopilot.REPORTS/"dubletten_dauerbetrieb.json").is_file()):
         return "DONE", {**progress,"cache_reused":True}
+    # Old progress has no sweep provenance. Do not treat a partial legacy
+    # cursor as the start of a new, complete sweep. Reset only once.
+    if (progress.get("next_phase") == "sweep" and progress.get("next_group_cursor") is not None
+            and not (isinstance(progress.get("sweep_input_signature"),str)
+                     and re.fullmatch(r"[0-9a-f]{64}",progress["sweep_input_signature"])
+                     and type(progress.get("sweep_input_changed")) is bool)):
+        progress = {}
     placeholders = ",".join("?" for _ in roots)
     current = f"""FROM space_hash_evidence h
         JOIN files f ON f.path=h.path AND f.root=h.root AND f.size=h.size AND f.mtime_ns=h.mtime_ns
@@ -511,6 +521,16 @@ def duplicate_plan(db, progress=None):
         WHERE h.root IN ({placeholders}) AND h.full_sha256 IS NOT NULL
           AND h.full_checked_utc>=datetime('now','-30 days')"""
     phase, cursor, rows = duplicate_group_page(db,current,roots,progress)
+    # A priority page is not part of the complete keyset sweep. Preserve the
+    # first sweep signature and a sticky change flag while continuing its
+    # bounded pages. Continuous inventory updates cannot starve the cursor.
+    if phase == "sweep" and cursor is not None:
+        sweep_signature = progress["sweep_input_signature"]
+        sweep_changed = (progress["sweep_input_changed"] or sweep_signature != signature
+                         or progress.get("input_signature") != signature)
+    else:
+        sweep_signature = signature if phase == "sweep" else None
+        sweep_changed = False
     confirmed = []
     observations = {}
     processed = 0
@@ -560,6 +580,12 @@ def duplicate_plan(db, progress=None):
                     role = entry["role"]
                     two_keeper_totals[role] = two_keeper_totals.get(role, 0) + entry["allocated_bytes"]
     page = duplicate_next_page(phase,cursor,rows,processed)
+    # The physical end of a changed sweep is not a complete review of the
+    # latest catalog. Keep the next priority/sweep transition but do not
+    # advertise completion or permit the 24-hour cache in that case.
+    if page["sweep_reached_end"] and sweep_changed:
+        page["sweep_reached_end"] = False
+    page.update(sweep_input_signature=sweep_signature, sweep_input_changed=sweep_changed)
     batches = duplicate_review_batches(confirmed, live)
     retention = retention_catalog.review_page(confirmed, live,
         source_roles=REVIEW_SOURCE_ROLES, keeper_roles=REVIEW_KEEPER_ROLES,
