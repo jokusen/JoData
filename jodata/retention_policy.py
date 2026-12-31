@@ -153,12 +153,40 @@ def review_batch(candidates):
     if type(candidates) is not tuple or len(candidates) > 256:
         raise ValueError("PAGE_LIMIT")
     assessments = [assess(c) for c in candidates]
-    valid = [c for c in candidates if _valid_candidate(c)]
-    counts = Counter(c.key for c in valid)
-    keeper_keys = {k.key for c in valid for k in c.keepers}
+    # Invalid evidence can still identify a source or a keeper on this page.
+    counts = Counter()
+    keeper_counts = Counter()
+    source_domains = {}
+    uncertain_sources = set()
+    unbounded = False
+    for c in candidates:
+        if type(c) is not Candidate:
+            continue
+        if _identifier(c.key):
+            counts[c.key] += 1
+            if _valid_candidate(c):
+                source_domains[c.key] = c.domain
+            else:
+                uncertain_sources.add(c.key)
+        if type(c.keepers) in (tuple, list):
+            if len(c.keepers) > 32:
+                unbounded = True
+                continue
+            keeper_counts.update(
+                k.key for k in c.keepers if type(k) is Keeper and _identifier(k.key))
+
+    def keeper_conflict(k):
+        # A matching source/keeper identity is protected by withholding the
+        # keeper itself. Conflicting or ambiguous evidence holds dependents too.
+        return (keeper_counts[k.key] > 1 or counts[k.key] > 1
+                or k.key in uncertain_sources
+                or (k.key in source_domains and source_domains[k.key] != k.domain))
+
     return tuple(
         Assessment(Decision.NEEDS_PROOF, "PAGE_IDENTITY_CONFLICT", a.candidate_key)
-        if a.decision is Decision.REVIEW_CANDIDATE
-        and (counts[a.candidate_key] > 1 or a.candidate_key in keeper_keys) else a
-        for a in assessments
+        if a.decision is Decision.REVIEW_CANDIDATE and (
+            unbounded or counts[c.key] > 1 or c.key in keeper_counts
+            or any(keeper_conflict(k) for k in c.keepers)
+        ) else a
+        for c, a in zip(candidates, assessments)
     )
