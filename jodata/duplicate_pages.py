@@ -16,7 +16,7 @@ def duplicate_group_page(db, current, roots, progress, *, limit=240):
     if cursor is not None and not (isinstance(cursor, list) and len(cursor) == 2
             and isinstance(cursor[0], str) and len(cursor[0]) == 64
             and all(c in "0123456789abcdef" for c in cursor[0])
-            and type(cursor[1]) is int and cursor[1] > 0):
+            and type(cursor[1]) is int and 0 < cursor[1] <= (1 << 63) - 1):
         phase, cursor = "priority", None
     where = ""
     params = list(roots)
