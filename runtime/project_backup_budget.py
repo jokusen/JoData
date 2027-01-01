@@ -50,9 +50,14 @@ def capture_peak(source,target,progress):
         if not isinstance(name,str) or not re.fullmatch(r"[0-9a-f]{64}\.sqlite3",name) or name[:64]!=progress.get("sha256"):
             raise ValueError("pending export identity")
         snapshot=Path(target)/name
-        if snapshot.resolve()!=snapshot or not stat.S_ISREG(snapshot.lstat().st_mode):
+        if snapshot.resolve()!=snapshot:
             raise ValueError("pending snapshot identity")
-        return OVERHEAD if phase=="check" else snapshot.stat().st_size+OVERHEAD
+        info=snapshot.lstat()
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError("pending snapshot identity")
+        # The retained snapshot is already counted in store usage. Only
+        # restoration needs space for another copy of that snapshot.
+        return OVERHEAD if phase=="check" else integer(info.st_size)+OVERHEAD
     size=logical_size(source)
     # A newly retained snapshot and its separate verification copy; reserve
     # one extra copy for the small single-tick capture path.
