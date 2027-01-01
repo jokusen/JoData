@@ -122,9 +122,11 @@ def _digest(path, *, expected=None, copy_to=None):
         while chunk := stream.read(1024 * 1024):
             digest.update(chunk)
             size += len(chunk)
+            if size > before.st_size:
+                raise ValueError("source grew past admitted size")
             if copy_to:
                 copy_to.write(chunk)
-        if _identity(os.fstat(stream.fileno())) != _identity(before):
+        if size != before.st_size or _identity(os.fstat(stream.fileno())) != _identity(before):
             raise ValueError("source changed while reading")
     if _identity(path.lstat()) != _identity(before):
         raise ValueError("source changed after reading")
@@ -168,10 +170,14 @@ def _validate_entries(entries):
 
 def _restore_file(store, root, entry):
     destination = root / _safe_relative(entry["path"])
+    source = _physical(store / "objects" / entry["sha256"])
+    before = source.lstat()
+    if not stat.S_ISREG(before.st_mode) or before.st_size != entry['size']:
+        raise ValueError('restore source size or type mismatch')
     _private_dir(destination.parent)
     fd = os.open(destination, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
     with os.fdopen(fd, "wb") as output:
-        observed = _digest(store / "objects" / entry["sha256"], copy_to=output)
+        observed = _digest(source, expected=_identity(before), copy_to=output)
         output.flush()
         os.fsync(output.fileno())
     expected = entry["sha256"], entry["size"]
@@ -221,7 +227,7 @@ def list_manifests(store, project):
 
 
 def run_slice(source, store, project, progress, *, max_files=64,
-              max_bytes=64 * 1024 ** 2, seconds=20, exclusions=()):
+              max_bytes=64 * 1024 ** 2, seconds=20, exclusions=(), store_generation=None):
     """Perform one resumable bounded capture/restore step. Caller owns scheduling.
 
     WAIT_RESOURCES includes required_bytes when a single file exceeds max_bytes.
@@ -243,6 +249,13 @@ def run_slice(source, store, project, progress, *, max_files=64,
     staging = _private_dir(store / "staging")
     checkpoint = staging / (project + ".json")
     config = {"source": str(source), "project": project, "exclusions": list(exclusions)}
+    if store_generation is not None:
+        config['store_generation'] = store_generation
+    def save_checkpoint(value):
+        raw = _json_bytes(value)
+        if store_generation is not None and len(raw) > 32*1024**2:
+            raise ValueError('HDD checkpoint metadata budget exceeded')
+        _write(checkpoint, raw)
     state, published = None, False
     deadline = time.monotonic() + seconds
     try:
@@ -251,15 +264,15 @@ def run_slice(source, store, project, progress, *, max_files=64,
         if not state or state.get("phase") == "done" or state.get("config") != config:
             state = {"config": config, "runid": uuid.uuid4().hex, "phase": "capture",
                      "scan": _scan(source, exclusions), "files": [], "new_objects": 0, "restored": 0}
-            _write(checkpoint, _json_bytes(state))
+            save_checkpoint(state)
         used, count = 0, 0
         while state["phase"] == "capture" and len(state["files"]) < len(state["scan"]["entries"]):
             entry = state["scan"]["entries"][len(state["files"])]
             if entry["size"] > max_bytes:
-                _write(checkpoint, _json_bytes(state))
+                save_checkpoint(state)
                 return "WAIT_RESOURCES", {**_summary(state), "required_bytes": entry["size"]}
             if count and (count >= max_files or used + entry["size"] > max_bytes or time.monotonic() >= deadline):
-                _write(checkpoint, _json_bytes(state))
+                save_checkpoint(state)
                 return "CONTINUE", _summary(state)
             captured, new = _capture(source, store, entry)
             state["files"].append(captured)
@@ -270,7 +283,7 @@ def run_slice(source, store, project, progress, *, max_files=64,
                 raise ValueError("source changed before restore")
             state["phase"] = "restore"
             state["restore_dir"] = str(_private_dir(staging / ("restore-" + project + "-" + state["runid"])))
-            _write(checkpoint, _json_bytes(state))
+            save_checkpoint(state)
         root = _physical(Path(state["restore_dir"]))
         if root.parent != staging or root.name != "restore-" + project + "-" + state["runid"]:
             raise ValueError("invalid restore checkpoint")
@@ -278,10 +291,10 @@ def run_slice(source, store, project, progress, *, max_files=64,
         while state["restored"] < len(state["files"]):
             entry = state["files"][state["restored"]]
             if entry["size"] > max_bytes:
-                _write(checkpoint, _json_bytes(state))
+                save_checkpoint(state)
                 return "WAIT_RESOURCES", {**_summary(state), "required_bytes": entry["size"]}
             if count and (count >= max_files or used + entry["size"] > max_bytes or time.monotonic() >= deadline):
-                _write(checkpoint, _json_bytes(state))
+                save_checkpoint(state)
                 return "CONTINUE", _summary(state)
             destination = root / _safe_relative(entry["path"])
             if destination.exists():  # Recover after restore completed but checkpoint did not.
@@ -309,11 +322,11 @@ def run_slice(source, store, project, progress, *, max_files=64,
             _write(manifest, _json_bytes(data), immutable=True)
         published = True
         state["phase"] = "done"
-        _write(checkpoint, _json_bytes(state))
+        save_checkpoint(state)
         return "DONE", {**_summary(state), "manifest": manifest.relative_to(store).as_posix(),
                         "generation": json.loads(manifest.read_text(encoding="utf-8"))["generation"],
                         "unchanged": matching is not None, "restore_verified": len(state["files"])}
     except (OSError, ValueError, KeyError, TypeError) as error:
-        _write(checkpoint, _json_bytes(None))
+        save_checkpoint(None)
         return "RETRY", {"phase": "rescan", "error": type(error).__name__,
                          "reason": str(error), "local_only": True, "manifest_published": published}

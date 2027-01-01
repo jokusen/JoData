@@ -30,6 +30,10 @@ def admission(store,home,peak):
     store=Path(store);home=Path(home)
     if store.resolve()!=store or home.resolve()!=home:
         raise ValueError("capacity path identity")
+    import project_backup_role as role
+    if store == role.STORE:
+        role.require(store)
+        return role.capacity(store, 100*GIB, peak)
     used=int(subprocess.check_output(["du","-s","-B1",str(store)],text=True,timeout=10).split()[0]) if store.exists() else 0
     return plan(used,shutil.disk_usage(home).free,peak)
 
@@ -43,7 +47,7 @@ def logical_size(source):
         size=db.execute("PRAGMA page_size").fetchone()[0]
     return max(source.stat().st_size,integer(pages)*integer(size))
 
-def capture_peak(source,target,progress):
+def capture_peak(source,target,progress,*,logical=None):
     phase=progress.get("phase")
     if phase in ("check","restore"):
         name=progress.get("file","")
@@ -53,7 +57,7 @@ def capture_peak(source,target,progress):
         if snapshot.resolve()!=snapshot or not stat.S_ISREG(snapshot.lstat().st_mode):
             raise ValueError("pending snapshot identity")
         return OVERHEAD if phase=="check" else snapshot.stat().st_size+OVERHEAD
-    size=logical_size(source)
+    size=logical_size(source) if logical is None else integer(logical)
     # A newly retained snapshot and its separate verification copy; reserve
     # one extra copy for the small single-tick capture path.
     return size*(3 if size<=128*MIB else 2)+OVERHEAD
@@ -66,5 +70,5 @@ def archive_peak(size):
     return upper*(2 if upper>128*MIB else 1)+OVERHEAD
 
 def wait_result(progress,result):
-    return "WAIT_RESOURCES",{**progress,"reason":"Prognostizierter SQLite-Spitzenbedarf passt nicht ins Speicherbudget",
+    return "WAIT_RESOURCES",{**progress,"reason":"Prognostizierter Spitzenbedarf passt nicht ins Speicherbudget",
                               "capacity_plan":result}
