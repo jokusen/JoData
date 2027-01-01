@@ -22,13 +22,23 @@ import time
 # emitted by scoped_directory. Keep the writer and display validator aligned.
 _DIRECTORY_DIAGNOSTIC_CODES = frozenset({"directory device changed","Invalid directory scope"})
 
+def _receipt_object(pairs):
+    record={}
+    for key,value in pairs:
+        if key in record:
+            raise ValueError("RECEIPT_DUPLICATE_KEY")
+        record[key]=value
+    return record
+
+
 def receipt_observation(adapter, receipt, pin, attempt_pin, index, entry):
     """Classify a journal already in the approved directory, without changing it."""
     row={"index":index,"attempt":"original" if attempt_pin==pin else "recovery",
          "attempt_sha256":attempt_pin,"state":"INVALID_RECEIPT"}
     try:
         journal=adapter.read_private(receipt,8192)
-        events=[json.loads(line) for line in journal.split(b"\n")[:-1]] if journal.endswith(b"\n") else []
+        events=[json.loads(line.decode("utf-8"),object_pairs_hook=_receipt_object)
+                for line in journal.split(b"\n")[:-1]] if journal.endswith(b"\n") else []
     except (OSError,ValueError,TypeError,UnicodeError,RecursionError):
         return row
     if not all(isinstance(x,dict) and x.get("manifest_sha256")==attempt_pin
@@ -132,12 +142,22 @@ def execute(reports,mounted,health,progress=None,*,adapter):
         attempt_pin,receipt=adapter.effective_journal(reports,pin,i,recovery)
         # Only the approved journal directory is durably synced below. A
         # different parent is never an authorized receipt location.
-        if receipt.parent != folder:
+        if attempt_pin!=recovery.get(i,pin) or receipt.parent != folder:
             waiting["INTERRUPTED_RECEIPT"]+=1
             interrupted[i]={"index":i,"attempt":"original" if attempt_pin==pin else "recovery",
                             "attempt_sha256":attempt_pin,"state":"INVALID_LOCATION"}
             continue
-        if os.path.lexists(receipt):
+        try:
+            receipt.lstat()
+        except FileNotFoundError:
+            pending.append((i,e,receipt))
+            continue
+        except OSError:
+            waiting["INTERRUPTED_RECEIPT"]+=1
+            interrupted[i]={"index":i,"attempt":"original" if attempt_pin==pin else "recovery",
+                            "attempt_sha256":attempt_pin,"state":"INVALID_RECEIPT"}
+            continue
+        else:
             row=receipt_observation(adapter,receipt,pin,attempt_pin,i,e)
             if row["state"]=="REMOVED":
                 done+=1;total+=e["allocated_bytes"]
@@ -145,8 +165,6 @@ def execute(reports,mounted,health,progress=None,*,adapter):
                 waiting["INTERRUPTED_RECEIPT"]+=1
                 prior_diagnosis(row,progress,pin)
                 interrupted[i]=row
-        else:
-            pending.append((i,e,receipt))
     if not pending:
         return report("WAIT_PROOF" if waiting else "DONE",
                       {"removed":done,"allocated_removed_bytes":total,"blocked":dict(waiting)})
