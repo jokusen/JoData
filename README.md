@@ -6,6 +6,10 @@ Open-source modules for data inventory, duplicate discovery and storage organisa
 
 **Development status:** portable core and application source, including the worker scheduler and local adapter implementations. Real site configuration, historical host reports, deployment grants, hardware state and unrelated legacy one-off scripts are intentionally excluded. This is not a pre-authorized production installation.
 
+## Retention policy
+
+See [the JoData guardrails](AGENTS.md#retention-and-storage-relief) for data-class backup targets, bounded version history and reuse of verified recovery evidence. These are policy targets, not a claim that automatic retention is implemented or a grant to remove data.
+
 ## Run the tests
 
 Core: Python 3.11 or newer; standard library only.
@@ -16,7 +20,7 @@ The application integration suite uses a temporary Linux site with seven synthet
 
     python3 -B ci/run_runtime_tests.py
 
-The application suite runs 415 software tests. The 27 original host-evidence checks (including real OCR and historical storage reports) remain separate local acceptance requirements. The test runner checks parent-process external command and network audit events; it is not an OS-level security sandbox.
+The portable application test count is asserted by `ci/run_runtime_tests.py` and reported by CI. The 27 original host-evidence checks (including real OCR and historical storage reports) remain separate local acceptance requirements. The test runner checks parent-process external command and network audit events; it is not an OS-level security sandbox.
 
 `runtime/` is the canonical portable application source. The test runner stages the core package under the existing runtime name `jodata_core` to avoid its historical `jodata.py` module name collision. The worker must not be started against actual disks from the synthetic site. Historical hardware and cleanup helpers are included only where required by the existing software test or release scope; do not invoke them on real hardware without a separate approved local procedure. No real grants are included.
 
