@@ -818,8 +818,17 @@ def migration_dispatch(progress,cache_lock):
         if not timing.call("owner_lock",health.held_lock,cache_lock,autopilot.REPORTS):
             return "WAIT_RESOURCES",{**progress,"reason":"OWNER_LOCK_REQUIRED"}
         def ready():
-            return (timing.call("workload_guard",guard.reason) or timing.call("load_guard",background_load_reason) or timing.call("io_guard",health.io_reason)
-                    or (None if timing.call("health_guard",health.health_ok,{role},passive_host_health) else "HEALTH"))
+            why=timing.call("workload_guard",guard.reason) or timing.call("load_guard",background_load_reason)
+            if why:return why
+            why=timing.call("io_guard",health.io_reason)
+            if why:
+                # The initial admission stays strict. After durable read
+                # progress only, consider quiet peer cgroups instead of
+                # treating every moderate self-induced stall as competition.
+                if (why!="IO_PRESSURE" or not timing.committed_bytes
+                        or not timing.call("own_io_window",mh.own_io_window)):
+                    return why
+            return None if timing.call("health_guard",health.health_ok,{role},passive_host_health) else "HEALTH"
         why=ready()
         if why:return "WAIT_RESOURCES",{**progress,"reason":why}
         medium=timing.call("media_identity",mounted,role)
