@@ -817,6 +817,7 @@ def migration_dispatch(progress,cache_lock):
         role="WD30_RO"
         if not timing.call("owner_lock",health.held_lock,cache_lock,autopilot.REPORTS):
             return "WAIT_RESOURCES",{**progress,"reason":"OWNER_LOCK_REQUIRED"}
+        baseline=None
         def ready():
             why=timing.call("workload_guard",guard.reason) or timing.call("load_guard",background_load_reason)
             if why:return why
@@ -826,7 +827,7 @@ def migration_dispatch(progress,cache_lock):
                 # progress only, consider quiet peer cgroups instead of
                 # treating every moderate self-induced stall as competition.
                 if (why!="IO_PRESSURE" or not timing.committed_bytes
-                        or not timing.call("own_io_window",mh.own_io_window)):
+                        or not timing.call("own_io_window",mh.own_io_window,baseline=baseline)):
                     return why
             return None if timing.call("health_guard",health.health_ok,{role},passive_host_health) else "HEALTH"
         why=ready()
@@ -848,6 +849,7 @@ def migration_dispatch(progress,cache_lock):
             budget=mh.adaptive_budget(timing.call("pressure_snapshot",Path("/proc/pressure/io").read_text))
         except OSError:
             budget=mh.SLICE
+        baseline=mh.own_io_sample()
         with ExitStack() as stack:
             db=timing.call("catalog_open",stack.enter_context,catalog())
             return mh.step(db,role,medium,progress,roots=timing.call("catalog_roots",roots_for,db,role,medium[0],medium[2]),

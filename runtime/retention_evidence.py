@@ -236,6 +236,48 @@ def database_history(jobs, index, row, source, identity):
             or cas._identity(cas._physical(live).lstat())[:2] != cas._identity(live_stat)[:2]
             or json.loads(cas._physical(receipt).read_text()) != row):
         return hold("OBSERVATION_CHANGED")
+    # Match the existing local compression receipt to an exact noncurrent
+    # export name and size. This is metadata-only historical evidence, not
+    # validation of archive bytes, independent recovery or deletion permission.
+    archive_match_count = archive_match_bytes = 0
+    archive_state = "NO_EXACT_LOCAL_RECEIPT"
+    archive_receipt = jobs.REPORTS/"projektsicherung"/f"compressed-database-{index}.json"
+    try:
+        from jodata_core.approval_io import read_private
+        raw_archive = read_private(cas._physical(archive_receipt), 1024*1024)
+        record = json.loads(raw_archive)
+        sha = record.get("original_sha256")
+        size = record.get("original_bytes")
+        packed = record.get("sha256")
+        chunks = record.get("chunks")
+        if (type(sha) is str and SHA.fullmatch(sha) and sha == record.get("source_export_sha256")
+                and type(packed) is str and SHA.fullmatch(packed)
+                and record.get("restore_verified") is True
+                and type(size) is int and size > 0
+                and type(record.get("size")) is int and record["size"] > 0
+                and isinstance(chunks,list) and 0 < len(chunks) <= 256
+                and all(isinstance(c,dict) and type(c.get("sha256")) is str
+                        and SHA.fullmatch(c["sha256"]) and type(c.get("size")) is int
+                        and c["size"] > 0 for c in chunks)
+                and sum(c["size"] for c in chunks)==record["size"]):
+            name=sha+".sqlite3"
+            if name in observed and name != source.name:
+                ident, mode, owner, links, blocks=observed[name]
+                if (stat.S_ISREG(mode) and owner==os.getuid() and links==1
+                        and ident[0]==parent[0][0] and ident[2]==size
+                        and ident[:2]!=[live_stat.st_dev,live_stat.st_ino]
+                        and not any(n.startswith(name+"-") for n in names)
+                        and metadata(directory/name)==observed[name]
+                        and read_private(cas._physical(archive_receipt),1024*1024)==raw_archive):
+                    archive_match_count=1
+                    archive_match_bytes=blocks*512
+                    archive_state="EXACT_LOCAL_HISTORICAL_RECEIPT_METADATA_ONLY"
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        archive_state="LOCAL_RECEIPT_UNAVAILABLE"
+    if (metadata(directory)!=parent or any(metadata(directory/n)!=m for n,m in observed.items())
+            or cas._identity(cas._physical(live).lstat())[:2]!=cas._identity(live_stat)[:2]
+            or json.loads(cas._physical(receipt).read_text())!=row):
+        return hold("OBSERVATION_CHANGED")
     stamp = row.get("source_snapshot_unix", row.get("updated_unix"))
     now = time.time()
     age = int(now-stamp) if type(stamp) in (float, int) and 0 < stamp <= now else None
@@ -245,6 +287,10 @@ def database_history(jobs, index, row, source, identity):
             "receipt_age_seconds": age, "noncurrent_exports": older,
             "noncurrent_allocated_bytes": allocated, "protected_exports": protected,
             "other_entries": other,
+            "local_historical_archive_receipt": archive_state,
+            "local_historical_archive_matched_exports": archive_match_count,
+            "local_historical_archive_matched_allocated_bytes": archive_match_bytes,
+            "independent_historical_restore_verified": False,
             "missing": ["CURRENT_RECOVERY_FRESHNESS", "HISTORY_POLICY_BOUNDARY",
                         "EXACT_INDEPENDENT_RESTORE_AND_KEY", "PERMANENT_TARGET",
                         "CONTENT_RECHECK", "REFERENCES_AND_ACTIVE_USE"]}
