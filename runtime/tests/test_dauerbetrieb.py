@@ -225,6 +225,33 @@ class DurableQueueTests(unittest.TestCase):
             rows = tasks.large_cross_disk_candidates(db, ["/source"])
             self.assertEqual([row[1] for row in rows], ["/source/large", "/source/medium"])
 
+    def test_ssd_keeper_priority_excludes_unrelated_and_already_hashed_files(self):
+        import autopilot
+        mib=1024**2
+        with autopilot.database(self.report_dir/"ssd-priority.sqlite3") as db:
+            tasks.space_optimizer.setup(db)
+            db.execute("CREATE INDEX dauer_size ON files(size)")
+            db.executemany("INSERT INTO scopes VALUES(?,?,7,'now',NULL,'COMPLETE',0)",
+                           (("/ssd",1),("/peer",2),("/alias",1),("/noise",3)))
+            files=[("/ssd/a","/ssd",7,450*mib,"a"),("/ssd/b","/ssd",7,200*mib,"b"),
+                   ("/ssd/c","/ssd",7,600*mib,"c"),("/ssd/d","/ssd",7,300*mib,"d"),("/ssd/stale","/ssd",6,500*mib,"stale"),
+                   ("/peer/a","/peer",7,450*mib,"a"),("/peer/b","/peer",7,200*mib,"b"),
+                   ("/peer/c","/peer",7,600*mib,"c"),("/peer/d","/peer",7,300*mib,"d"),("/peer/stale","/peer",7,500*mib,"stale"),
+                   ("/peer/renamed","/peer",7,450*mib,"renamed"),("/alias/a","/alias",7,450*mib,"a")]
+            files.extend((f"/noise/{i}","/noise",7,900*mib,str(i)) for i in range(520))
+            db.executemany("INSERT INTO files VALUES(?,?,?,?,3,?,'')",files)
+            for path,root,size,device in (("/ssd/a","/ssd",450,1),("/ssd/b","/ssd",200,1),
+                                          ("/ssd/stale","/ssd",500,1),("/ssd/d","/ssd",300,1),("/peer/b","/peer",200,2)):
+                db.execute("INSERT INTO space_hash_evidence VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                           (path,root,device,4,size*mib,3,4,size*mib,1,None,"a"*64,"now"))
+            self.assertEqual(tasks.large_cross_disk_candidates(db,["/peer"]),[])
+            with patch.object(tasks,"NVME_DATA_ROOTS",("/ssd",)):
+                rows=tasks.ssd_keeper_candidates(db,["/peer","/alias"],None)
+                self.assertEqual([row[1] for row in rows],["/peer/a"])
+                next_rows=tasks.ssd_keeper_candidates(db,["/peer"],[rows[0][4],rows[0][0]])
+                self.assertEqual([row[1] for row in next_rows],["/peer/d"])
+                self.assertEqual(tasks.ssd_keeper_candidates(db,["/peer"],[next_rows[0][4],next_rows[0][0]]),[])
+
     def test_ft_search_is_literal_and_checks_current_generation(self):
         test_catalog = self.report_dir / "catalog.sqlite3"
         import autopilot
