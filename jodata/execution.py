@@ -18,6 +18,10 @@ import stat
 import subprocess
 import time
 
+# These are the only explicitly allowlisted human-readable diagnostics
+# emitted by scoped_directory. Keep the writer and display validator aligned.
+_DIRECTORY_DIAGNOSTIC_CODES = frozenset({"directory device changed","Invalid directory scope"})
+
 def receipt_observation(adapter, receipt, pin, attempt_pin, index, entry):
     """Classify a journal already in the approved directory, without changing it."""
     row={"index":index,"attempt":"original" if attempt_pin==pin else "recovery",
@@ -53,8 +57,10 @@ def prior_diagnosis(row, progress, pin):
     d=matches[0].get("diagnostic")
     if (isinstance(d,dict) and set(d)=={"index","phase","code","errno"}
             and type(d["index"]) is int and d["index"]==row["index"]
-            and all(isinstance(d[k],str) and re.fullmatch(r"[A-Za-z0-9_]{1,80}",d[k])
-                    for k in ("phase","code"))
+            and isinstance(d["phase"],str) and re.fullmatch(r"[A-Za-z0-9_]{1,80}",d["phase"])
+            and isinstance(d["code"],str)
+            and (re.fullmatch(r"[A-Za-z0-9_]{1,80}",d["code"])
+                 or d["code"] in _DIRECTORY_DIAGNOSTIC_CODES)
             and (d["errno"] is None or type(d["errno"]) is int and 0<=d["errno"]<=65535)):
         row["diagnostic"]=dict(d)
 
@@ -288,7 +294,7 @@ def execute(reports,mounted,health,progress=None,*,adapter):
                          "SOURCE_BUSY_OR_CHANGED","FRESH_REFERENCE_CHANGED","LAST_IDENTITY_CHANGED",
                          "FRESH_REFERENCE_CHANGED_AFTER_INTENT","INVENTORY_TIME","REFERENCE_TIME",
                          "REFERENCE_SCOPE_CHANGED","REFERENCE_ROOT_LINK","MIXXX_IDENTITY","MIXXX_MISSING",
-                         "MIXXX_PARENT","directory device changed","Invalid directory scope"}
+                         "MIXXX_PARENT"} | _DIRECTORY_DIAGNOSTIC_CODES
                 code=str(error) if isinstance(error,(ValueError,OSError)) and str(error) in allowed else type(error).__name__
                 diagnostic={"index":i,"phase":phase,"code":code,
                             "errno":error.errno if isinstance(error,OSError) else None}

@@ -164,7 +164,10 @@ def review_batch(candidates):
             continue
         if _identifier(c.key):
             counts[c.key] += 1
-            if _valid_candidate(c):
+            # A matching domain cannot resolve missing or stale evidence
+            # about the identity or content of a proposed keeper.
+            if (_valid_candidate(c) and c.source_identity_current
+                    and c.source_content_verified):
                 source_domains[c.key] = c.domain
             else:
                 uncertain_sources.add(c.key)
