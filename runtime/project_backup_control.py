@@ -52,9 +52,10 @@ def compress_object(source,objects,seconds=75):
 
 def database_object(index,progress):
     # A previous observation is never a checkpoint or a fresh proof.
-    if "db_history" in progress:
+    if "db_history" in progress or "db_history_preview" in progress:
         progress = dict(progress)
-        progress.pop("db_history")
+        progress.pop("db_history",None)
+        progress.pop("db_history_preview",None)
     return _archive_database(index, progress)
 
 
@@ -73,17 +74,20 @@ def _archive_database(index, progress):
     import project_backup_stream_job as stream_job
     import project_backup_budget as budget
     source,ident=stream_job.source_for(jobs,index,row)
-    def completed(outcome):
-        state, result = outcome
-        if state != "DONE":
-            return outcome
+    def observe_history():
         import retention_evidence
         try:
             review = retention_evidence.database_history(jobs, index, row, source, ident)
         except (OSError, ValueError, RuntimeError, TypeError, KeyError, IndexError):
             review = {"decision": "NEEDS_PROOF", "reason": "OBSERVATION_UNAVAILABLE",
                       "approved_bytes": 0}
-        return state, {**result, "db_history": review}
+        return review
+
+    def completed(outcome):
+        state, result = outcome
+        if state != "DONE":
+            return outcome
+        return state, {**result, "db_history": observe_history()}
 
     reused=stream_job.reuse_existing(jobs,index,row,source,ident)
     if reused is not None:
@@ -96,7 +100,8 @@ def _archive_database(index, progress):
                               'store_full_read_only_reuse':True}))
         return completed(reused)
     if reason:
-        return 'WAIT_RESOURCES',{**progress,'reason':reason}
+        # Distinguish current diagnostic metadata from a completed archive.
+        return 'WAIT_RESOURCES',{**progress,'reason':reason,'db_history_preview':observe_history()}
     if stream_job.select_method(source.stat().st_size)=='gzip-members-v1':
         return completed(stream_job.tick(jobs,index,row,progress))
     capacity=budget.admission(jobs.STORE,jobs.HOME,budget.archive_peak(source.stat().st_size))

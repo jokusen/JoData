@@ -52,6 +52,27 @@ class ReferenceReviewTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError,'REFERENCE_JSON_ESCAPE_INVALID'):
                 ref.match_file([str(p),ref.fp(p.stat())],patterns,time.monotonic()+3,chunk=3,max_file=1024)
 
+    def test_large_escaped_json_is_fully_checked_including_duplicate_keys(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p=Path(tmp)/'reference.json'
+            p.write_bytes(b'{"padding":"'+b'x'*(27*1024**2)+b'","track":"caf\\u00e9.mp3","track":"elsewhere"}')
+            patterns=ref.match_patterns([{'source':'/fixture/café.mp3'}])
+            self.assertEqual(ref.match_file([str(p),ref.fp(p.stat())],patterns,time.monotonic()+15,chunk=256*1024,max_file=64*1024**2),{0})
+
+    def test_large_malformed_escaped_json_stays_blocked(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p=Path(tmp)/'reference.json'
+            p.write_bytes(b'{"padding":"'+b'x'*(3*1024**2)+b'","track":"\\u00e9')
+            with self.assertRaisesRegex(ValueError,'REFERENCE_JSON_ESCAPE_INVALID'):
+                ref.match_file([str(p),ref.fp(p.stat())],{'fixture':{0}},time.monotonic()+10,chunk=256*1024,max_file=64*1024**2)
+
+    def test_large_json_still_obeys_existing_file_bound(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p=Path(tmp)/'reference.json'
+            p.write_bytes(b'{"padding":"'+b'x'*(3*1024**2)+b'","track":"\\u00e9"}')
+            with self.assertRaisesRegex(ValueError,'REFERENCE_CHANGED'):
+                ref.match_file([str(p),ref.fp(p.stat())],{'fixture':{0}},time.monotonic()+10,chunk=256*1024,max_file=2*1024**2)
+
     def test_overlapping_roots_explicitly_rejected(self):
         with tempfile.TemporaryDirectory() as tmp:
             p=Path(tmp);q=p/'child';q.mkdir()

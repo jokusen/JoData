@@ -236,6 +236,31 @@ class MigrationHashTests(unittest.TestCase):
         (own/"io.pressure").write_text(p(1))
         self.assertFalse(m.own_io_window(**opts))
 
+    def test_self_io_uses_fresh_interval_before_avg10_catches_up(self):
+        opts,own,peer,system,p=self.pressure_tree()
+        def pressure(n,total):
+            return p(n).replace("total=1",f"total={total}")
+        (own/"io.pressure").write_text(pressure(0,100))
+        base=m.own_io_sample(**{**opts,"host":pressure(0,1000)})
+        self.assertIsNotNone(base)
+        (own/"io.pressure").write_text(pressure(1,190))
+        now={**opts,"host":pressure(3,1100),"baseline":base}
+        self.assertTrue(m.own_io_window(**now))
+        (own/"io.pressure").write_text(pressure(1,189))
+        self.assertFalse(m.own_io_window(**now))
+        (own/"io.pressure").write_text(pressure(1,200))
+        (peer/"io.pressure").write_text(p(3))
+        self.assertFalse(m.own_io_window(**now))
+
+    def test_self_io_interval_refuses_reset_invalid_and_no_progress(self):
+        opts,own,peer,system,p=self.pressure_tree()
+        (own/"io.pressure").write_text(p(1))
+        base=m.own_io_sample(**opts)
+        self.assertIsNotNone(base)
+        for baseline in (None,base,(base[0],base[1]+1,0,0),(base[0],base[1],2,2),(base[0],base[1],False,0)):
+            self.assertFalse(m.own_io_window(**opts,baseline=baseline))
+        self.assertIsNone(m.own_io_sample(**{**opts,"host":p(3).replace("total=1","total=nan")}))
+
     def test_self_io_unknown_or_severe_fails_closed(self):
         opts,own,peer,system,p=self.pressure_tree()
         for host in (p(11),p(2),p("nan"),p(-1),"",p(3)+p(3)):

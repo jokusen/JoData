@@ -253,6 +253,23 @@ class IntegrationTests(unittest.TestCase):
         self.assertNotIn(extra.name,json.dumps(review))
         self.assertNotIn(str(self.root),json.dumps(review))
 
+    def test_history_local_archive_metadata_never_authorizes(self):
+        import os,retention_evidence,hashlib
+        extra=self.history_fixture()
+        raw=extra.read_bytes();sha=hashlib.sha256(raw).hexdigest()
+        actual=extra.with_name(sha+".sqlite3");extra.rename(actual)
+        self.out.write_text(json.dumps(dict(original_sha256=sha,source_export_sha256=sha,
+            original_bytes=len(raw),sha256="b"*64,size=3,chunks=[dict(sha256="b"*64,size=3)],
+            restore_verified=True)));self.out.chmod(0o600)
+        review=retention_evidence.database_history(j,0,self.row,self.path,a.stream.source_identity(self.path))
+        self.assertEqual(review["local_historical_archive_receipt"],"EXACT_LOCAL_HISTORICAL_RECEIPT_METADATA_ONLY")
+        self.assertEqual(review["local_historical_archive_matched_allocated_bytes"],actual.stat().st_blocks*512)
+        self.assertFalse(review["independent_historical_restore_verified"])
+        self.assertEqual(review["approved_bytes"],0)
+        actual.with_name(actual.name+"-wal").touch()
+        review=retention_evidence.database_history(j,0,self.row,self.path,a.stream.source_identity(self.path))
+        self.assertEqual(review["local_historical_archive_matched_exports"],0)
+
     def test_sidecar_and_alias_protection(self):
         extra = self.history_fixture()
         extra.with_name(extra.name+"-wal").touch()
@@ -310,6 +327,8 @@ class IntegrationTests(unittest.TestCase):
             state, result = self.step({"db_history":{"noncurrent_exports":123}})
         self.assertEqual(state,"WAIT_RESOURCES")
         self.assertNotIn("db_history",result)
+        self.assertEqual(result["db_history_preview"]["approved_bytes"],0)
+        self.assertNotEqual(result["db_history_preview"].get("noncurrent_exports"),123)
 
     def test_history_rechecks_metadata(self):
         import retention_evidence

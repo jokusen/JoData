@@ -189,7 +189,34 @@ def pressure_avg10(raw, kind):
     return n
 
 
-def own_io_window(*, root=Path("/sys/fs/cgroup"), membership=None, host=None, uid=None):
+def pressure_total(raw, kind):
+    """Kernel cumulative stalled microseconds; not device utilization."""
+    rows=[line.split() for line in raw.splitlines() if line.startswith(kind+" ")]
+    need(len(rows)==1,"PRESSURE_ROW")
+    values=[item.split("=",1)[1] for item in rows[0][1:] if item.startswith("total=")]
+    need(len(values)==1 and re.fullmatch(r"[0-9]{1,20}",values[0]) is not None,"PRESSURE_TOTAL")
+    return int(values[0])
+
+
+def own_io_sample(*, root=Path("/sys/fs/cgroup"), membership=None, host=None, uid=None):
+    """Read an interval baseline for this exact cgroup, not an attribution claim."""
+    try:
+        uid=os.getuid() if uid is None else uid
+        if uid==0:return None
+        expected=f"/user.slice/user-{uid}.slice/user@{uid}.service/app.slice/jodata-dauerbetrieb.service"
+        membership=Path("/proc/self/cgroup").read_text() if membership is None else membership
+        if membership.strip()!="0::"+expected:return None
+        own=root/expected.lstrip("/")
+        st=own.stat()
+        if own.is_symlink() or not own.is_dir():return None
+        host=Path("/proc/pressure/io").read_text() if host is None else host
+        local=(own/"io.pressure").read_text()
+        return (st.st_dev,st.st_ino,pressure_total(host,"some"),pressure_total(local,"some"))
+    except (OSError,ValueError,TypeError,AttributeError):
+        return None
+
+
+def own_io_window(*, root=Path("/sys/fs/cgroup"), membership=None, host=None, uid=None, baseline=None):
     """Conservative scheduling hint for this read-only, low-priority worker.
 
     PSI is stalled time, not device utilization. Cgroup averages are not
@@ -210,7 +237,20 @@ def own_io_window(*, root=Path("/sys/fs/cgroup"), membership=None, host=None, ui
         if not 2<full<=10 or some>10:return False
         own=root/expected.lstrip("/")
         local=pressure_avg10((own/"io.pressure").read_text(),"some")
-        if local<full:return False
+        if local<full:
+            # A short-lived oneshot cgroup may not yet have a representative
+            # avg10. Require a same-cgroup interval with positive local stalls
+            # accounting for substantially all observed host stalled time.
+            # Still a scheduling hint, not proof of causal attribution.
+            current=own_io_sample(root=root,membership=membership,host=host,uid=uid)
+            if (not isinstance(baseline,tuple) or len(baseline)!=4
+                    or any(type(v) is not int or v<0 for v in baseline)
+                    or current is None or current[:2]!=baseline[:2]):
+                return False
+            host_delta=current[2]-baseline[2]
+            own_delta=current[3]-baseline[3]
+            if host_delta<=0 or own_delta<=0 or own_delta*10<host_delta*9:
+                return False
         parent=root
         count=0
         for part in Path(expected).parts[1:]:
