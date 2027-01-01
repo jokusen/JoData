@@ -222,6 +222,49 @@ def references(entries,deadline,*,byte_budget=DEFAULT_REFERENCE_BYTES):
     return proof["found"]
 
 
+def preserve_unapproved_legacy_manifest(reports,path,raw,pin):
+    """Retire only a private, unapproved review result under the owner lock.
+
+    The old bytes remain durable and the active path is cleared only after
+    verifying that there is no approval, recovery grant or receipt of any
+    kind. A crash after archiving but before clearing is safely repeatable.
+    """
+    import cycle7_manifest_gate as gate
+    folder=approval_path(reports).parent
+
+    def no_authority():
+        try:
+            st=folder.lstat()
+        except FileNotFoundError:
+            return True
+        return (stat.S_ISDIR(st.st_mode) and st.st_uid==os.getuid()
+                and not st.st_mode&0o077 and bv.no_link_dir(folder)
+                and not any(folder.iterdir()))
+
+    if not no_authority():
+        return False
+    archive=path.with_name(f"Dubletten_Gesamtcharge_Manifest.legacy-{pin}.json")
+    if os.path.lexists(archive):
+        # The previous tick may have stopped before its fsync. Verify and
+        # flush this exact private file before clearing the active name.
+        with os.fdopen(os.open(archive,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK),"rb") as f:
+            st=os.fstat(f.fileno())
+            if (not stat.S_ISREG(st.st_mode) or st.st_uid!=os.getuid()
+                    or st.st_mode&0o077 or f.read(MAX_MANIFEST+1)!=raw):
+                raise ValueError("LEGACY_MANIFEST_ARCHIVE_CONFLICT")
+            os.fsync(f.fileno())
+        gate.syncdir(archive.parent)
+    else:
+        gate.exclusive(archive,raw)
+    # The archive is a report, never a grant. Do not clear the active
+    # manifest if authority or the precise original bytes have changed.
+    if not no_authority() or read_private(path)!=raw:
+        raise ValueError("LEGACY_MANIFEST_CHANGED")
+    path.unlink()
+    gate.syncdir(path.parent)
+    return True
+
+
 def prepare(reports,progress,mounted, *, report_source=None, protected=()):
     frozen=freeze(reports,report_source=report_source,protected=protected)
     entries=frozen["entries"]
@@ -257,11 +300,24 @@ def prepare(reports,progress,mounted, *, report_source=None, protected=()):
     if count<len(entries):
         return "CONTINUE",result
     path=reports/"Dubletten_Gesamtcharge_Manifest.json"
-    if path.exists():
+    if os.path.lexists(path):
         raw=read_private(path)
         pin=hashlib.sha256(raw).hexdigest()
         manifest=exact_plan(raw,pin)
-    else:
+        import cycle7_manifest_gate as gate
+        # The special cycle's pinned proof has its own lifecycle. Only old
+        # regular review results with completed, matching content may migrate.
+        if (state.get("reference_version")!=REFERENCE_VERSION
+                and frozen_pin!=gate.PIN and not os.path.lexists(reports/gate.MARKER)):
+            verified=state["verified"]
+            checked=state.get("reference_cursor",0)
+            if type(checked) is not int or not 0<=checked<=len(verified):
+                raise ValueError("REFERENCE_CURSOR")
+            if not all(e in verified for e in manifest["entries"]):
+                raise ValueError("LEGACY_MANIFEST_CONTENT_BINDING")
+            if not preserve_unapproved_legacy_manifest(reports,path,raw,pin):
+                return "WAIT_PROOF",{**result,"reason":"LEGACY_MANIFEST_AUTHORITY_OR_RECEIPTS"}
+    if not os.path.lexists(path):
         # Persist bounded reference windows, not a repeatedly scanned full batch.
         checked=state.get("reference_cursor",0)
         found=set(state.get("reference_blocked",[]))

@@ -218,6 +218,101 @@ class BatchTests(unittest.TestCase):
         self.assertTrue(gate.prepared_mode(self.reports,raw,info["manifest_sha256"]))
         self.assertFalse(b.approval_path(self.reports).exists())
 
+    def legacy_prepared_fixture(self, rows):
+        p=self.reports/"dubletten_dauerbetrieb.json"
+        p.write_text(json.dumps({"updated":"now","review_batches":[{"entries":rows}]}));p.chmod(0o600)
+        b.freeze(self.reports)
+        state=self.reports/"Dubletten_Gesamtpruefung_Fortschritt.json"
+        state.write_text(json.dumps({"frozen_pin":hashlib.sha256(b.read_private(b.frozen_path(self.reports))).hexdigest(),
+             "cursor":len(rows),"verified":rows,"blocked":{},"reference_cursor":len(rows),"reference_blocked":[]}));state.chmod(0o600)
+        path=self.reports/"Dubletten_Gesamtcharge_Manifest.json"
+        old,pin=self.raw(rows)
+        path.write_bytes(old);path.chmod(0o600)
+        archived=path.with_name(f"Dubletten_Gesamtcharge_Manifest.legacy-{pin}.json")
+        return path,old,pin,archived
+
+    def test_unapproved_legacy_manifest_resumes_full_reference_scan(self):
+        import cycle7_manifest_gate as gate
+        rows=[self.row(str(i)+".jpg") for i in range(10)]
+        path,old,pin,archived=self.legacy_prepared_fixture(rows)
+        self.assertFalse(gate.prepared_mode(self.reports,old,pin))
+        with patch.object(b,"verify_entry") as verify,patch.object(b,"references",side_effect=[{rows[0]["source"]},set()]) as scan:
+            status,info=b.prepare(self.reports,{},None)
+            self.assertEqual((status,info.get("reference_checked")),("CONTINUE",8))
+            self.assertFalse(path.exists())
+            self.assertEqual(b.read_private(archived),old)
+            self.assertEqual(scan.call_args.args[0],rows[:8])
+            status,info=b.prepare(self.reports,{},None)
+            self.assertEqual((status,info["ready_count"]),("DONE",9))
+            self.assertEqual(scan.call_args.args[0],rows[8:])
+            verify.assert_not_called()
+        raw=b.read_private(path)
+        self.assertNotEqual(info["manifest_sha256"],pin)
+        self.assertTrue(gate.prepared_mode(self.reports,raw,info["manifest_sha256"]))
+        self.assertFalse(b.approval_path(self.reports).exists())
+        self.assertEqual(b.read_private(archived),old)
+
+    def test_legacy_manifest_with_approval_or_receipts_is_not_superseded(self):
+        row=self.row()
+        path,old,pin,archived=self.legacy_prepared_fixture([row])
+        folder=b.approval_path(self.reports).parent
+        folder.mkdir(mode=0o700)
+        for marker in (folder/(pin+".0.jsonl"),b.approval_path(self.reports)):
+            marker.write_text("{}");marker.chmod(0o600)
+            with patch.object(b,"references") as scan,patch.object(b,"verify_entry") as verify:
+                status,info=b.prepare(self.reports,{},None)
+                self.assertEqual((status,info.get("reason")),("WAIT_PROOF","LEGACY_MANIFEST_AUTHORITY_OR_RECEIPTS"))
+                self.assertEqual(b.read_private(path),old)
+                self.assertFalse(archived.exists())
+                scan.assert_not_called();verify.assert_not_called()
+            self.assertEqual(marker.read_text(),"{}")
+            marker.unlink()
+
+    def test_legacy_archive_replay_keeps_exact_original(self):
+        row=self.row()
+        path,old,pin,archived=self.legacy_prepared_fixture([row])
+        archived.write_bytes(old);archived.chmod(0o600)
+        with patch.object(b,"references",return_value=set()) as scan,patch.object(b,"verify_entry") as verify:
+            status,info=b.prepare(self.reports,{},None)
+            self.assertEqual((status,info["ready_count"]),("DONE",1))
+            scan.assert_called_once()
+            verify.assert_not_called()
+        self.assertEqual(b.read_private(archived),old)
+        self.assertFalse(b.approval_path(self.reports).exists())
+
+    def test_legacy_archive_conflict_never_overwrites_or_unlinks(self):
+        row=self.row()
+        path,old,pin,archived=self.legacy_prepared_fixture([row])
+        archived.write_bytes(b"other");archived.chmod(0o600)
+        with patch.object(b,"references") as scan:
+            with self.assertRaisesRegex(ValueError,"LEGACY_MANIFEST_ARCHIVE_CONFLICT"):
+                b.prepare(self.reports,{},None)
+            scan.assert_not_called()
+        self.assertEqual(b.read_private(path),old)
+        self.assertEqual(b.read_private(archived),b"other")
+
+    def test_legacy_all_referenced_is_held_without_new_manifest(self):
+        import dubletten_zyklen as z
+        row=self.row()
+        path,old,pin,archived=self.legacy_prepared_fixture([row])
+        with patch.object(b,"references",return_value={row["source"]}):
+            status,info=b.prepare(self.reports,{},None)
+        self.assertEqual((status,info["reason"]),("WAIT_PROOF","NO_ELIGIBLE_ENTRIES"))
+        self.assertFalse(path.exists())
+        self.assertEqual(b.read_private(archived),old)
+        self.assertEqual(z.empty_evidence(self.reports)[1],{row["source"]})
+
+    def test_legacy_manifest_content_mismatch_preserves_original(self):
+        path,old,pin,archived=self.legacy_prepared_fixture([self.row()])
+        different,_=self.raw([self.row("unverified.jpg")])
+        path.write_bytes(different)
+        with patch.object(b,"references") as scan:
+            with self.assertRaisesRegex(ValueError,"LEGACY_MANIFEST_CONTENT_BINDING"):
+                b.prepare(self.reports,{},None)
+            scan.assert_not_called()
+        self.assertEqual(b.read_private(path),different)
+        self.assertFalse(archived.exists())
+
     def test_regular_reference_failure_preserves_content_and_no_manifest(self):
         row=self.row()
         p=self.reports/"dubletten_dauerbetrieb.json"
