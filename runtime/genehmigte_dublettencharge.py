@@ -287,13 +287,24 @@ def prepare(reports,progress,mounted, *, report_source=None, protected=()):
         if time.monotonic()>deadline-10 or budget+3*e["bytes"]>2*GIB and state["cursor"]>start:
             break
         budget+=3*e["bytes"]
+        deadline_exhausted=False
         try:
             item=verify_entry(e,mounted,deadline)
             state["verified"].append(item)
         except (OSError,ValueError,subprocess.SubprocessError) as exc:
+            deadline_exhausted=isinstance(exc,TimeoutError) and exc.args==("BUDGET_TIME",)
+            # A local read deadline is not a failed content proof. Give this
+            # exact row one fresh window; persist the bound across restarts.
+            if deadline_exhausted and state.get("content_budget_retry_cursor")!=state["cursor"]:
+                state["content_budget_retry_cursor"]=state["cursor"]
+                autopilot.atomic_private(state_path,json.dumps(state,sort_keys=True))
+                break
             state["blocked"][str(state["cursor"])]=type(exc).__name__+":"+str(exc).split(":")[0][:60] if isinstance(exc,ValueError) else type(exc).__name__
+        state.pop("content_budget_retry_cursor",None)
         state["cursor"]+=1
         autopilot.atomic_private(state_path,json.dumps(state,sort_keys=True))
+        if deadline_exhausted:
+            break
     count=state["cursor"]
     result={"checked":count,"total":len(entries),"verified_count":len(state["verified"]),
             "blocked_count":len(state["blocked"]),"excluded":frozen["excluded"],"data_action":"NONE"}

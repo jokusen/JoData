@@ -313,6 +313,44 @@ class BatchTests(unittest.TestCase):
         self.assertEqual(b.read_private(path),different)
         self.assertFalse(archived.exists())
 
+    def content_budget_fixture(self, names):
+        rows=[self.row(name) for name in names]
+        source=self.reports/"dubletten_dauerbetrieb.json"
+        source.write_text(json.dumps({"updated":"now","review_batches":[{"entries":rows}]}))
+        source.chmod(0o600)
+        return rows
+
+    def test_content_deadline_defers_only_current_row_to_next_tick(self):
+        rows=self.content_budget_fixture(["a.jpg","b.jpg"])
+        with patch.object(b,"verify_entry",side_effect=[rows[0],TimeoutError("BUDGET_TIME"),rows[1]]) as verify,patch.object(b,"references",return_value=set()):
+            status,info=b.prepare(self.reports,{},None)
+            self.assertEqual((status,info["checked"],info["verified_count"],info["blocked_count"]),("CONTINUE",1,1,0))
+            self.assertFalse((self.reports/"Dubletten_Gesamtcharge_Manifest.json").exists())
+            status,info=b.prepare(self.reports,{},None)
+            self.assertEqual((status,info["ready_count"]),("DONE",2))
+            self.assertEqual([call.args[0]["source"] for call in verify.call_args_list],[rows[0]["source"],rows[1]["source"],rows[1]["source"]])
+        self.assertFalse(b.approval_path(self.reports).exists())
+
+    def test_content_deadline_retry_is_bounded_and_later_row_gets_new_window(self):
+        rows=self.content_budget_fixture(["a.jpg","b.jpg"])
+        with patch.object(b,"verify_entry",side_effect=[TimeoutError("BUDGET_TIME"),TimeoutError("BUDGET_TIME"),rows[1]]) as verify,patch.object(b,"references",return_value=set()):
+            status,info=b.prepare(self.reports,{},None)
+            self.assertEqual((status,info["checked"],info["blocked_count"]),("CONTINUE",0,0))
+            status,info=b.prepare(self.reports,{},None)
+            self.assertEqual((status,info["checked"],info["blocked_count"]),("CONTINUE",1,1))
+            status,info=b.prepare(self.reports,{},None)
+            self.assertEqual((status,info["ready_count"],info["blocked_count"]),("DONE",1,1))
+            self.assertEqual([call.args[0]["source"] for call in verify.call_args_list],[rows[0]["source"],rows[0]["source"],rows[1]["source"]])
+        self.assertFalse(b.approval_path(self.reports).exists())
+
+    def test_content_failures_other_than_internal_budget_remain_blocked(self):
+        rows=self.content_budget_fixture(["a.jpg","b.jpg","c.jpg","d.jpg"])
+        with patch.object(b,"verify_entry",side_effect=[TimeoutError("DEVICE_TIMEOUT"),OSError("I/O"),ValueError("HASH_MISMATCH"),rows[3]]) as verify,patch.object(b,"references",return_value=set()):
+            status,info=b.prepare(self.reports,{},None)
+            self.assertEqual((status,info["checked"],info["ready_count"],info["blocked_count"]),("DONE",4,1,3))
+            self.assertEqual(verify.call_count,4)
+        self.assertFalse(b.approval_path(self.reports).exists())
+
     def test_regular_reference_failure_preserves_content_and_no_manifest(self):
         row=self.row()
         p=self.reports/"dubletten_dauerbetrieb.json"
