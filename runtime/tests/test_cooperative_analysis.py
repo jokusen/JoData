@@ -88,6 +88,26 @@ class CooperativeAnalysis(unittest.TestCase):
             state,p=t.hash_slice(self.db,"fixture",self.medium,{"cursor":10},ready=Mock(side_effect=[None,"IO_PRESSURE"]))
             self.assertEqual((state,p["cursor"]),("WAIT_RESOURCES",10));read.assert_not_called()
 
+    def test_ssd_keeper_priority_does_not_starve_normal_cursor(self):
+        priority=(99,str(self.root/"priority.mp4"),str(self.root),1,64*1024**2,7)
+        with patch.object(t,"roots_for",return_value=[str(self.root)]),patch.object(t.space_optimizer,"setup"),patch.object(t,"catalog_rows",return_value=self.rows),patch.object(t,"ssd_keeper_candidates",return_value=[priority],create=True) as choose,patch.object(t.space_optimizer,"current_record",return_value={}),patch.object(t.space_optimizer,"load_cached",return_value=(None,None)),patch.object(t,"mounted",return_value=self.medium),patch.object(t.space_optimizer,"full_digest",return_value="a"*64) as read,patch.object(t.space_optimizer,"save_cached"),patch("migration_hash.own_io_sample",return_value=None):
+            state,p=t.hash_slice(self.db,"WD1003",self.medium,{"cursor":10},ready=Mock(side_effect=[None,None,"IO_PRESSURE"]))
+            self.assertEqual((state,p["cursor"],p["confirmed"],p["ssd_priority_cursor"]),("WAIT_RESOURCES",10,1,10))
+            self.assertEqual(p["ssd_priority_after"],[priority[4],priority[0]])
+            choose.assert_called_once()
+            state,p=t.hash_slice(self.db,"WD1003",self.medium,p,ready=lambda:None)
+            self.assertEqual((state,p["examined"],p["confirmed"]),("DONE",2,3))
+            choose.assert_called_once()
+            self.assertEqual(read.call_count,3)
+
+    def test_ssd_priority_never_reads_when_initial_pressure_blocks(self):
+        priority=(99,str(self.root/"priority.mp4"),str(self.root),1,64*1024**2,7)
+        with patch.object(t,"roots_for",return_value=[str(self.root)]),patch.object(t.space_optimizer,"setup"),patch.object(t,"catalog_rows",return_value=self.rows),patch.object(t,"ssd_keeper_candidates",return_value=[priority],create=True),patch.object(t.space_optimizer,"current_record") as record,patch.object(t.space_optimizer,"full_digest") as read:
+            state,p=t.hash_slice(self.db,"WD1003",self.medium,{"cursor":10},ready=lambda:"IO_PRESSURE")
+            self.assertEqual((state,p["cursor"]),("WAIT_RESOURCES",10))
+            self.assertNotEqual(p.get("ssd_priority_cursor"),10)
+            record.assert_not_called();read.assert_not_called()
+
     def test_content_pressure_before_open(self):
         with patch.object(t,"roots_for",return_value=[str(self.root)]),patch.object(t,"catalog_rows",return_value=self.rows),patch.object(t.enrich,"open_checked") as open_file:
             state,p=t.inspect_slice(self.db,"fixture",self.medium,{"cursor":10,"classified":4},ready=lambda:"IO_PRESSURE")

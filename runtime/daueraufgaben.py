@@ -244,6 +244,47 @@ def large_cross_disk_candidates(db, roots):
     """, (64*1024**2, GIB, *roots)).fetchall()
 
 
+def ssd_keeper_candidates(db, roots, after):
+    """Prioritize unresolved large name/size matches to an indexed SSD hash.
+
+    This selects work only, never certifies content or keeper suitability.
+    Use the current catalog generations and existing indexes, with bounded
+    source and result windows; normal collision traversal remains authoritative.
+    """
+    ssd_roots = tuple(NVME_DATA_ROOTS)
+    if not ssd_roots or not roots:
+        return []
+    source_slots = ",".join("?" for _ in ssd_roots)
+    target_slots = ",".join("?" for _ in roots)
+    if not (isinstance(after,list) and len(after)==2
+            and all(type(v) is int and v>0 for v in after)):
+        after = [GIB+1, 0]
+    return db.execute(f"""
+        WITH known_ssd AS MATERIALIZED (
+            SELECT f.size,f.name_fold,s.device FROM files f
+            JOIN scopes s ON s.root=f.root AND s.generation=f.generation
+            JOIN space_hash_evidence h ON h.path=f.path AND h.root=f.root
+                AND h.device=s.device AND h.size=f.size AND h.mtime_ns=f.mtime_ns
+            WHERE f.root IN ({source_slots}) AND f.size BETWEEN ? AND ?
+                AND h.full_sha256 IS NOT NULL
+            ORDER BY f.size DESC,f.rowid LIMIT 512
+        ), keys AS MATERIALIZED (
+            SELECT DISTINCT size,name_fold,device FROM known_ssd
+        )
+        SELECT DISTINCT f.rowid,f.path,f.root,s.device,f.size,f.mtime_ns
+        FROM keys x JOIN files f INDEXED BY files_meta
+            ON f.name_fold=x.name_fold AND f.size=x.size
+        JOIN scopes s ON s.root=f.root AND s.generation=f.generation
+            AND s.device!=x.device
+        LEFT JOIN space_hash_evidence h ON h.path=f.path AND h.root=f.root
+            AND h.device=s.device AND h.size=f.size AND h.mtime_ns=f.mtime_ns
+            AND h.full_sha256 IS NOT NULL
+        WHERE f.root IN ({target_slots}) AND h.path IS NULL
+            AND (f.size<? OR (f.size=? AND f.rowid>?))
+        ORDER BY f.size DESC,f.rowid LIMIT 1
+    """, (*ssd_roots,64*1024**2,GIB,*roots,after[0],after[0],after[1])).fetchall()
+
+
 def analysis_pressure_reason():
     # Use the same host-wide PSI admission rule as migration and media review.
     # No new threshold, no special permission for older readers.
@@ -281,11 +322,22 @@ def hash_slice(db, role, medium, progress, *, ready=analysis_pressure_reason):
         return why
     rows = catalog_rows(db, roots, cursor, 160, collisions=True)
     priority_rows = [] if cursor else large_cross_disk_candidates(db, roots)
+    priority_state = {}
+    targeted = bool(cursor and role in ROLES and role != NVME)
+    if targeted:
+        priority_state = {k:progress[k] for k in ("ssd_priority_cursor","ssd_priority_after")
+                          if k in progress}
+        # One priority attempt per advancing ordinary cursor. A large/slow
+        # candidate cannot take every tick; a keyset rotates failed candidates.
+        if priority_state.get("ssd_priority_cursor") != cursor:
+            priority_rows = ssd_keeper_candidates(db,roots,priority_state.get("ssd_priority_after"))
+            if not priority_rows:
+                priority_state.update(ssd_priority_cursor=cursor,ssd_priority_after=None)
     work = [(True, row) for row in priority_rows] + [(False, row) for row in rows]
     for priority, (rid, path, root, device, size, mtime) in work:
         why=read_pressure(size)
         if why:
-            return "WAIT_RESOURCES", {"cursor": cursor, **stats, "reason": why}
+            return "WAIT_RESOURCES", {"cursor": cursor, **stats, **priority_state, "reason": why}
         if priority and remaining - size < GIB:
             continue
         if time.monotonic() >= deadline:
@@ -303,10 +355,10 @@ def hash_slice(db, role, medium, progress, *, ready=analysis_pressure_reason):
                 if size > remaining:
                     break
                 if mounted(role) != medium:
-                    return "WAIT_MEDIA", {"cursor": cursor, **stats}
+                    return "WAIT_MEDIA", {"cursor": cursor, **stats, **priority_state}
                 why=read_pressure(size)
                 if why:
-                    return "WAIT_RESOURCES", {"cursor": cursor, **stats, "reason": why}
+                    return "WAIT_RESOURCES", {"cursor": cursor, **stats, **priority_state, "reason": why}
                 remaining -= size
                 try:
                     digest = space_optimizer.full_digest(info, deadline, max_size=max_size)
@@ -314,17 +366,19 @@ def hash_slice(db, role, medium, progress, *, ready=analysis_pressure_reason):
                     stats["unread"] += 1
                 else:
                     if mounted(role) != medium:
-                        return "WAIT_MEDIA", {"cursor": cursor, **stats}
+                        return "WAIT_MEDIA", {"cursor": cursor, **stats, **priority_state}
                     space_optimizer.save_cached(db, info, sample, digest)
                     db.commit()
                     stats["confirmed"] += 1
                     committed_bytes += size
+        if priority and targeted:
+            priority_state.update(ssd_priority_cursor=cursor,ssd_priority_after=[size,rid])
         if not priority:
             stats["examined"] += 1
             cursor = rid
     complete = not rows or (cursor == rows[-1][0] and len(rows) < 160)
     return ("DONE" if complete else "CONTINUE"), {
-        "cursor": 0 if complete else cursor, "cycle_finished": complete, **stats}
+        "cursor": 0 if complete else cursor, "cycle_finished": complete, **stats, **priority_state}
 
 
 def setup_content(db):
