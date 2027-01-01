@@ -26,7 +26,7 @@ FIELDS=("dev","inode","size","mtime","ctime","allocated","links")
 class PhaseTiming:
     """Bounded current-slot aggregates; never paths, identities or digests."""
     PHASES=frozenset(("owner_lock","workload_guard","load_guard","io_guard","health_guard",
-        "media_identity","mount_epoch","pressure_snapshot","catalog_open","catalog_roots",
+        "media_identity","mount_epoch","pressure_snapshot","own_io_window","catalog_open","catalog_roots",
         "scope","catalog_setup","catalog_rows","file_identity","file_open","whole_hash_cache",
         "whole_read","whole_commit","checkpoint_load","block_read","block_commit"))
 
@@ -177,6 +177,55 @@ def rows(db,roots,device,phase,cursor):
 
 def scope_signature(db,roots,device):
     return [list(db.execute("SELECT root,generation,state,errors FROM scopes WHERE root=? AND device=?",(r,device)).fetchone() or ()) for r in sorted(roots)]
+
+def pressure_avg10(raw, kind):
+    """Reject missing, duplicate and non-finite kernel pressure fields."""
+    rows=[line.split() for line in raw.splitlines() if line.startswith(kind+" ")]
+    need(len(rows)==1,"PRESSURE_ROW")
+    values=[item.split("=",1)[1] for item in rows[0][1:] if item.startswith("avg10=")]
+    need(len(values)==1,"PRESSURE_FIELD")
+    n=float(values[0])
+    need(0<=n<=100,"PRESSURE_RANGE")
+    return n
+
+
+def own_io_window(*, root=Path("/sys/fs/cgroup"), membership=None, host=None, uid=None):
+    """Conservative scheduling hint for this read-only, low-priority worker.
+
+    PSI is stalled time, not device utilization. Cgroup averages are not
+    additive and do not prove causality. Require positive local evidence,
+    quiet peer subtrees and a bounded host stall signal. Unknown observation
+    preserves the ordinary admission rule. Never use for copy/delete.
+    """
+    try:
+        uid=os.getuid() if uid is None else uid
+        if uid==0:return False
+        expected=f"/user.slice/user-{uid}.slice/user@{uid}.service/app.slice/jodata-dauerbetrieb.service"
+        membership=Path("/proc/self/cgroup").read_text() if membership is None else membership
+        if membership.strip()!="0::"+expected:return False
+        host=Path("/proc/pressure/io").read_text() if host is None else host
+        full=pressure_avg10(host,"full")
+        some=pressure_avg10(host,"some")
+        # Initial pilot: substantial host-wide stalls still stop the slice.
+        if not 2<full<=10 or some>10:return False
+        own=root/expected.lstrip("/")
+        local=pressure_avg10((own/"io.pressure").read_text(),"some")
+        if local<full:return False
+        parent=root
+        count=0
+        for part in Path(expected).parts[1:]:
+            child=parent/part
+            if child.is_symlink() or not child.is_dir():return False
+            for peer in parent.iterdir():
+                if peer==child or not peer.is_dir():continue
+                count+=1
+                if count>256 or peer.is_symlink():return False
+                if pressure_avg10((peer/"io.pressure").read_text(),"some")>2:return False
+            parent=child
+        return True
+    except (OSError,ValueError,TypeError,AttributeError):
+        return False
+
 
 def adaptive_budget(pressure_text):
     """Only choose a larger bounded slice on a known low-pressure snapshot."""

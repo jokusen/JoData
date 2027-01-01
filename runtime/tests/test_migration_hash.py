@@ -210,6 +210,61 @@ class MigrationHashTests(unittest.TestCase):
         self.assertEqual((timer.read_bytes,timer.committed_bytes,timer.committed_blocks),(0,0,0))
         self.assertNotIn("whole_read",timer.snapshot()["phases"])
 
+    def pressure_tree(self):
+        uid=1000
+        root=self.root/"cgroup";root.mkdir()
+        relative="/user.slice/user-1000.slice/user@1000.service/app.slice/jodata-dauerbetrieb.service"
+        own=root/relative.lstrip("/");own.mkdir(parents=True)
+        def pressure(n):return f"some avg10={n} avg60=0 avg300=0 total=1\nfull avg10={n} avg60=0 avg300=0 total=1\n"
+        (own/"io.pressure").write_text(pressure(5))
+        peer=own.parent/"foreground.service";peer.mkdir()
+        (peer/"io.pressure").write_text(pressure(0))
+        system=root/"system.slice";system.mkdir()
+        (system/"io.pressure").write_text(pressure(1))
+        opts=dict(root=root,membership="0::"+relative,host=pressure(3),uid=uid)
+        return opts,own,peer,system,pressure
+
+    def test_self_io_requires_local_evidence_and_quiet_peers(self):
+        opts,own,peer,system,p=self.pressure_tree()
+        self.assertTrue(m.own_io_window(**opts))
+        (peer/"io.pressure").write_text(p(3))
+        self.assertFalse(m.own_io_window(**opts))
+        (peer/"io.pressure").write_text(p(0))
+        (system/"io.pressure").write_text(p(3))
+        self.assertFalse(m.own_io_window(**opts))
+        (system/"io.pressure").write_text(p(0))
+        (own/"io.pressure").write_text(p(1))
+        self.assertFalse(m.own_io_window(**opts))
+
+    def test_self_io_unknown_or_severe_fails_closed(self):
+        opts,own,peer,system,p=self.pressure_tree()
+        for host in (p(11),p(2),p("nan"),p(-1),"",p(3)+p(3)):
+            self.assertFalse(m.own_io_window(**{**opts,"host":host}))
+        self.assertFalse(m.own_io_window(**{**opts,"membership":"0::/other"}))
+        self.assertFalse(m.own_io_window(**{**opts,"uid":0}))
+        (peer/"io.pressure").unlink()
+        self.assertFalse(m.own_io_window(**opts))
+
+    def test_dispatch_own_io_only_after_commit_and_health_still_required(self):
+        import duplicate_review_cycle7 as h
+        import jodata_workload_guard as g
+        def step(db,role,medium,progress,**kw):
+            self.assertIsNone(kw["ready"]())
+            kw["timing"].committed_bytes=64
+            io.return_value="IO_PRESSURE"
+            self.assertIsNone(kw["ready"]())
+            health.return_value=False
+            self.assertEqual(kw["ready"](),"HEALTH")
+            own.return_value=False
+            self.assertEqual(kw["ready"](),"IO_PRESSURE")
+            return "CONTINUE",{}
+        with patch.object(h,"held_lock",return_value=True),patch.object(g,"reason",return_value=None),patch.object(tasks,"background_load_reason",return_value=None),patch.object(h,"io_reason",return_value=None) as io,patch.object(h,"health_ok",return_value=True) as health,patch.object(m,"own_io_window",return_value=True) as own,patch.object(tasks,"mounted",return_value=self.medium),patch.object(tasks.subprocess,"check_output",return_value="12 ro"),patch.object(tasks,"catalog") as catalog,patch.object(tasks,"roots_for",return_value=[str(self.root)]),patch.object(m,"step",side_effect=step):
+            catalog.return_value.__enter__.return_value=self.db
+            state,result=tasks.migration_dispatch({},object())
+            self.assertEqual(state,"CONTINUE")
+            self.assertEqual(own.call_count,3)
+            self.assertEqual(result["migration_timing"]["phases"]["own_io_window"]["calls"],3)
+
     def test_dispatch_timing_on_owner_denial(self):
         state,p=tasks.dispatch("migration-hash/WD30_RO",{"migration_timing":{"stale":True}},cache_lock=None)
         self.assertEqual((state,p["reason"]),("WAIT_RESOURCES","OWNER_LOCK_REQUIRED"))

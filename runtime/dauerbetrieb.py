@@ -305,16 +305,68 @@ def due_cache_under_pressure(db, now):
     return None
 
 
-def claim(db, now, *, migration_window=False):
+def newly_authorized_recovery(db, now, reports):
+    """Offer one first slot for an exact new recovery grant, never authority.
+
+    Called only by the owner-locked normal tick. No persisted priority change,
+    journal mutation, or retry acceleration. The executor revalidates all
+    approvals, content, references and resource gates independently.
+    """
+    row = db.execute("""SELECT * FROM jobs WHERE name='dubletten-ausfuehrung'
+        AND group_name='none' AND priority=3 AND due<=?
+        AND state IN ('READY','CONTINUE','WAIT_PROOF','WAIT_RESOURCES','WAIT_APPROVAL')""",
+        (now,)).fetchone()
+    if row is None:
+        return None
+    try:
+        current, protected, _, _ = dubletten_zyklen.context(reports)
+        batch = genehmigte_dublettencharge
+        env = batch.approval.read_envelope(batch.approval_path(current),
+                                          max_manifest_bytes=batch.MAX_MANIFEST)
+        if env is None:
+            return None
+        pin, raw = env
+        entries = batch.exact_plan(raw, pin)["entries"]
+        if batch.read_private(current/dubletten_zyklen.MANIFEST) != raw:
+            return None
+        import cycle7_manifest_gate as gate
+        if not gate.prepared_mode(current, raw, pin):
+            return None
+        if any(e["source"] in protected for e in entries):
+            return None
+        attempts, latest, count = batch.recovery_history(current, pin, entries)
+        if not count:
+            return None
+        grant = batch.recovery_grant_path(current, count)
+        st = grant.lstat()
+        if (not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid()
+                or st.st_mode & 0o077 or st.st_nlink != 1
+                or not (row["last_started"] if row["last_started"] is not None else -1)
+                       < int(st.st_mtime) <= now):
+            return None
+        if not any(attempt == latest and not os.path.lexists(batch.journal_path(current, attempt, i))
+                   for i, attempt in attempts.items()):
+            return None
+        return row
+    except (OSError, ValueError, TypeError, KeyError, sqlite3.Error):
+        return None
+
+
+def claim(db, now, *, migration_window=False, recovery_reports=None):
     with db:
         job = db.execute("""
             SELECT * FROM jobs WHERE due<=? AND state!='RUNNING'
             ORDER BY CASE WHEN priority=0 THEN 0 ELSE 1 END, (priority * 45 + due), due, name LIMIT 1
         """, (now,)).fetchone()
-        if (job is not None and job["priority"] != 0
+        recovery = (newly_authorized_recovery(db, now, recovery_reports)
+                    if recovery_reports is not None and (job is None or job["priority"] != 0)
+                    else None)
+        if recovery is not None:
+            job = recovery
+        elif (job is not None and job["priority"] != 0
                 and job["name"] != "projekt-transportcache"):
             job = due_cache_under_pressure(db, now) or job
-        if migration_window and (job is None or job["priority"] != 0):
+        if recovery is None and migration_window and (job is None or job["priority"] != 0):
             preferred = migration_window_candidate(db,now,competing=job is not None and job["name"]!=MIGRATION_WINDOW_JOB)
             if preferred is not None:
                 job = preferred
@@ -445,9 +497,9 @@ th,td{border-bottom:1px solid #a4aeb7;padding:.42rem;text-align:left;vertical-al
     autopilot.atomic_private(reports / "dauerbetrieb.html", page + "".join(rows) + "</tbody></table></html>\n")
 
 
-def tick(db, dispatch, now=time.time, *, on_claim=None, migration_window=False):
+def tick(db, dispatch, now=time.time, *, on_claim=None, migration_window=False, recovery_reports=None):
     recover(db, int(now()))
-    job = claim(db, int(now()), migration_window=migration_window)
+    job = claim(db, int(now()), migration_window=migration_window, recovery_reports=recovery_reports)
     if not job:
         return None
     if on_claim:
@@ -572,7 +624,7 @@ def run_locked(args, parser, lock):
             started=time.monotonic_ns()
             report(db)
             timing_log["claim_report_us"]=(time.monotonic_ns()-started)//1000
-        outcome = tick(db, measured_dispatch,on_claim=measured_report,migration_window=migration_window)
+        outcome = tick(db, measured_dispatch,on_claim=measured_report,migration_window=migration_window,recovery_reports=REPORTS)
         if outcome or not (REPORTS / "dauerbetrieb.html").exists():
             started=time.monotonic_ns()
             report(db)

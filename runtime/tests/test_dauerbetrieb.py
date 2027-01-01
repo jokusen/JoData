@@ -40,6 +40,63 @@ class DurableQueueTests(unittest.TestCase):
                             "WHERE name='projekt-datenbank/0'",
                             (json.dumps({"reason":reason}), self.clock+300))
 
+    def recovery_fixture(self):
+        from contextlib import ExitStack
+        batch=scheduler.genehmigte_dublettencharge
+        cycles=scheduler.dubletten_zyklen
+        import cycle7_manifest_gate as gate
+        current=self.report_dir/"active-cycle";current.mkdir(mode=0o700)
+        scheduler.register(self.db,{"dubletten-ausfuehrung":("none",3,300,0)},self.clock)
+        pin="a"*64;latest="b"*64;raw=b"synthetic manifest"
+        grant=current/"new-grant";grant.write_bytes(b"synthetic grant");grant.chmod(0o600)
+        os.utime(grant,(self.clock,self.clock))
+        journal=current/"new-intent"
+        stack=ExitStack();self.addCleanup(stack.close)
+        stack.enter_context(patch.object(cycles,"context",return_value=(current,set(),0,6)))
+        stack.enter_context(patch.object(batch.approval,"read_envelope",return_value=(pin,raw)))
+        stack.enter_context(patch.object(batch,"exact_plan",return_value={"entries":[{"source":"/synthetic"}]}))
+        stack.enter_context(patch.object(batch,"read_private",return_value=raw))
+        strict=stack.enter_context(patch.object(gate,"prepared_mode",return_value=True))
+        history=stack.enter_context(patch.object(batch,"recovery_history",return_value=({0:latest},latest,1)))
+        stack.enter_context(patch.object(batch,"recovery_grant_path",return_value=grant))
+        stack.enter_context(patch.object(batch,"journal_path",return_value=journal))
+        return grant,journal,strict,history
+
+    def test_new_recovery_outranks_cache_and_migration_after_priority_zero(self):
+        self.recovery_fixture();self.pressure()
+        self.assertEqual(self.tick(lambda n,p:("DONE",p))[0],"volume")
+        with patch.object(scheduler,"migration_window_candidate") as migration:
+            result=scheduler.tick(self.db,lambda n,p:("WAIT_RESOURCES",p),now=lambda:self.clock,
+                                  migration_window=True,recovery_reports=self.report_dir)
+            self.assertEqual(result,("dubletten-ausfuehrung","WAIT_RESOURCES"))
+            migration.assert_not_called()
+        self.clock+=300
+        self.assertIsNone(scheduler.newly_authorized_recovery(self.db,self.clock,self.report_dir))
+
+    def test_recovery_priority_requires_due_and_unstarted_valid_grant(self):
+        grant,journal,strict,history=self.recovery_fixture()
+        self.assertIsNone(scheduler.newly_authorized_recovery(self.db,self.clock-1,self.report_dir))
+        strict.return_value=False
+        self.assertIsNone(scheduler.newly_authorized_recovery(self.db,self.clock,self.report_dir))
+        strict.return_value=True;history.side_effect=ValueError("invalid chain")
+        self.assertIsNone(scheduler.newly_authorized_recovery(self.db,self.clock,self.report_dir))
+        history.side_effect=None;journal.touch()
+        self.assertIsNone(scheduler.newly_authorized_recovery(self.db,self.clock,self.report_dir))
+        journal.unlink()
+        self.assertEqual(scheduler.newly_authorized_recovery(self.db,self.clock,self.report_dir)["name"],"dubletten-ausfuehrung")
+        os.utime(grant,(self.clock+5,self.clock+5))
+        self.assertIsNone(scheduler.newly_authorized_recovery(self.db,self.clock,self.report_dir))
+
+    def test_recovery_priority_does_not_change_other_waiting_jobs(self):
+        self.recovery_fixture()
+        self.tick(lambda n,p:("DONE",p))
+        before=dict(self.job("approved"))
+        self.assertEqual(scheduler.tick(self.db,lambda n,p:("WAIT_PROOF",p),now=lambda:self.clock,
+                         recovery_reports=self.report_dir)[0],"dubletten-ausfuehrung")
+        self.assertEqual(dict(self.job("approved")),before)
+        self.assertEqual(self.job("dubletten-ausfuehrung")["priority"],3)
+        self.assertEqual(self.job("dubletten-ausfuehrung")["due"],self.clock+300)
+
     def test_due_cache_never_preempts_priority_zero(self):
         self.pressure()
         self.assertEqual(self.tick(lambda n,p: ("DONE",p))[0],"volume")
