@@ -87,7 +87,9 @@ def match_file(row,patterns,deadline=None,*,chunk,max_file):
     # additional structured decoding; an unsupported large/invalid escaped
     # JSON document is not a negative reference proof.
     json_file=path.suffix.lower()==".json"
-    json_limit=2*1024**2
+    # Use the already enforced per-file reference budget; never treat an
+    # escaped large document as a negative proof merely due to its size.
+    json_limit=max_file
     json_bytes=bytearray();escaped=False
     def scan(value):
         nonlocal tail
