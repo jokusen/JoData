@@ -62,6 +62,27 @@ def capture_peak(source,target,progress,*,logical=None):
     # one extra copy for the small single-tick capture path.
     return size*(3 if size<=128*MIB else 2)+OVERHEAD
 
+def project_peak(max_bytes):
+    # Capture and restore share one slice byte counter. Allow for atomic
+    # checkpoint replacement, publication and filesystem metadata as well.
+    return integer(max_bytes)+96*MIB
+
+def layout_peak(entries,limit=32*MIB):
+    # The layout producer chunks each distinct oversized original once.
+    # Never assume that unverified chunks are already available.
+    limit=integer(limit)
+    if not limit:
+        raise ValueError('invalid chunk limit')
+    sizes={}
+    for row in entries:
+        sha=row['sha256']
+        size=integer(row['size'])
+        if not isinstance(sha,str) or not re.fullmatch('[0-9a-f]{64}',sha):
+            raise ValueError('invalid object digest')
+        if sizes.setdefault(sha,size)!=size:
+            raise ValueError('conflicting digest size')
+    return sum(size for size in sizes.values() if size>limit)+96*MIB
+
 def archive_peak(size):
     size=integer(size)
     # gzip expansion allowance and a possible full second set of chunks.

@@ -51,12 +51,11 @@ def completed(reports):
             raise ValueError("RECOVERY_REQUIRES_STRICT_REFERENCE")
     for i,e in enumerate(entries):
         attempt_pin,receipt=batch.effective_journal(reports,pin,i,recovery)
-        if not os.path.lexists(receipt):
+        if (attempt_pin!=recovery.get(i,pin) or receipt.parent!=p.parent
+                or not exists_strict(receipt)):
             return None
-        events=[json.loads(line) for line in batch.read_private(receipt,8192).splitlines()]
-        if (len(events)!=2 or [v.get("event") for v in events]!=["INTENT","REMOVED"]
-                or not all(v.get("manifest_sha256")==attempt_pin and v.get("index")==i for v in events)
-                or events[1].get("allocated_bytes")!=e["allocated_bytes"]):
+        from jodata_core.execution import receipt_observation
+        if receipt_observation(batch,receipt,pin,attempt_pin,i,e)["state"]!="REMOVED":
             return None
     return pin,entries
 
@@ -295,7 +294,21 @@ def register_recovery(reports,manifest,pin):
         raise ValueError("RECOVERY_REQUIRES_STRICT_REFERENCE")
     if any(e["source"] in protected for e in entries):
         raise ValueError("RECOVERY_PROTECTED")
+    attempts,previous,count=batch.recovery_history(current,oldpin,entries)
+    target=batch.recovery_grant_path(current,count+1)
+    if exists_strict(target):
+        raise ValueError("RECOVERY_ALREADY_REGISTERED")
     def validate(newraw,newpin):
-        return batch.recovery_plan(current,newraw,newpin,oldpin,entries)
+        if newpin!=pin:
+            raise ValueError("RECOVERY_PIN")
+        selected=batch.recovery_plan(current,newraw,newpin,oldpin,entries,
+                                     previous_pin=previous,attempts=attempts)
+        if any(exists_strict(batch.journal_path(current,newpin,i)) for i in selected):
+            raise ValueError("RECOVERY_JOURNAL_EXISTS")
+        return selected
+    def target_path(reports):
+        if reports!=current:
+            raise ValueError("RECOVERY_SCOPE")
+        return target
     batch.approval.register(current,manifest,pin,validate=validate,
-        target_path=batch.recovery_approval_path,max_manifest_bytes=batch.MAX_MANIFEST)
+        target_path=target_path,max_manifest_bytes=batch.MAX_MANIFEST)
