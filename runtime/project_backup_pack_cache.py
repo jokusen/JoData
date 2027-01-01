@@ -321,9 +321,8 @@ def layout_candidates(store, project, paths, deadline):
             continue
         key = hashlib.sha256(f"{parent}:layout-v2:{item.stem}".encode()).hexdigest()[:32]
         possible.add(key+".tar.gz")
-    # Keep the existing per-project cursor order for any potentially live
-    # project. Unmatched projects are reconsidered from scratch next tick.
-    return paths if any(p.name in possible for p in paths) else []
+    # Return only existing paths. A matching name is never deletion proof.
+    return [p for p in paths if p.name in possible]
 
 
 def tick(jobs, progress, lock, *, probe=remote_probe):
@@ -343,6 +342,7 @@ def tick(jobs, progress, lock, *, probe=remote_probe):
     projects=tuple(sorted(set(jobs.PROJECTS)|{"JoData-Kontrollzustand"}))
     candidates=[]
     skipped = 0
+    matching = 0
     deadline = time.monotonic()+2
     for project in projects:
         root=physical(jobs.STORE/"packs"/project)
@@ -353,21 +353,34 @@ def tick(jobs, progress, lock, *, probe=remote_probe):
                 relevant = layout_candidates(jobs.STORE, project, paths, deadline)
             except (OSError, RuntimeError, ValueError):
                 return "WAIT_PROOF", {"reason":"CACHE_LAYOUT_INDEX_UNAVAILABLE"}
+            relevant = set(relevant)
             skipped += len(paths)-len(relevant)
-            candidates.extend((project+"/"+p.name,project,p) for p in relevant)
+            matching += len(relevant)
+            if relevant:
+                # Preserve cursor positions within mixed projects, but never
+                # spend a proof attempt on a known layout miss.
+                candidates.extend((project+"/"+p.name,project,p,p in relevant) for p in paths)
     if not candidates and skipped:
         return "DONE", {"cursor":"","reclaimed_bytes":0,"without_layout":skipped,
+                        "matching_layout":0,"proof_attempted":False,
                         "reason":"NO_MATCHING_TRANSPORT_LAYOUT"}
     if not candidates:
-        return "DONE",{"cursor":"","reclaimed_bytes":0,"reason":"NO_TRANSPORT_PACKS"}
+        return "DONE",{"cursor":"","reclaimed_bytes":0,"without_layout":0,
+                       "matching_layout":0,"proof_attempted":False,"reason":"NO_TRANSPORT_PACKS"}
     candidates.sort()
     cursor=progress.get("cursor","")
     if type(cursor) is not str or len(cursor)>256:
         cursor=""
-    key,project,pack=next((x for x in candidates if x[0]>cursor),candidates[0])
+    selected=next((x for x in candidates if x[0]>cursor),None)
+    key,project,pack,has_layout=selected or candidates[0]
+    result=dict(cursor=key,project=project,reclaimed_bytes=0,without_layout=skipped,
+                matching_layout=matching,proof_attempted=has_layout,
+                cursor_wrapped=selected is None)
+    if not has_layout:
+        return "DONE",dict(result,reason="CANDIDATE_WITHOUT_LAYOUT")
     amount=reclaim_one(jobs.STORE,jobs.REPORTS,project,lock,probe=probe,pack=pack)
     if not amount and not journal_clear(jobs.REPORTS):
         return "WAIT_PROOF", {"reason":"TRANSPORT_CACHE_RECONCILIATION_REQUIRED"}
     # A failed proof advances the existing persisted cursor too; no starvation.
-    return "CONTINUE" if amount else "DONE",{"cursor":key,
-            "reclaimed_bytes":amount,"without_layout":skipped,"project":project,"reason":"VERIFIED_CACHE_REMOVED" if amount else "PROTECTED_OR_NOT_READY"}
+    return "CONTINUE" if amount else "DONE",dict(result,reclaimed_bytes=amount,
+            reason="VERIFIED_CACHE_REMOVED" if amount else "PROTECTED_OR_NOT_READY")
