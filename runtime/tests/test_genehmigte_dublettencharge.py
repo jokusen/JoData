@@ -13,6 +13,8 @@ class BatchTests(unittest.TestCase):
         self.temp=tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.reports=Path(self.temp.name)
+        io=patch("duplicate_review_cycle7.io_reason",return_value=None)
+        io.start();self.addCleanup(io.stop)
         self.roles={
             "NVMe_OS": b.SOURCES["NVMe_OS"][0],
             "SanDisk_RO":Path(b.bv.MEDIA["SanDisk_RO"][0]),
@@ -124,11 +126,14 @@ class BatchTests(unittest.TestCase):
             prepared.write_bytes(raw);prepared.chmod(0o600)
             # Same-filesystem fixture cannot satisfy real independent-device check.
             with patch.object(b,"exact_plan",return_value={"entries":proof}),patch.object(
-                    b.approval,"read_envelope",return_value=(pin,raw)),patch.object(
-                    b,"references",return_value=set()),patch.object(
+                    b.approval,"read_envelope",return_value=(pin,raw)),patch(
+                    "fresh_reference_gate.fresh",return_value={"found":set()}),patch(
+                    "fresh_reference_gate.current",return_value=True),patch.object(
                     b.subprocess,"run",return_value=Mock(returncode=1,stderr=b"")):
                 b.approval_path(self.reports).parent.mkdir()
                 state,info=b.execute(self.reports,None,healthy)
+                self.assertEqual((state,info["removed"]),("CONTINUE",1))
+                state,info=b.execute(self.reports,None,healthy,info)
                 self.assertEqual((state,info["removed"]),("DONE",2))
                 self.assertTrue(all(not Path(e["source"]).exists() for e in entries))
                 self.assertTrue(all(Path(p).read_bytes()==b"synthetic fixture"
@@ -142,41 +147,86 @@ class BatchTests(unittest.TestCase):
         rows=[self.row(str(i)+".jpg") for i in range(20)]
         pin=self.approve_fixture(rows)
         healthy=lambda:{r:{"state":"AKTUELLE_INDIKATOREN_UNAUFFAELLIG"} for r in self.roles}
-        with patch.object(b,"references",side_effect=lambda entries,deadline:{e["source"] for e in entries}) as scan, patch.object(b,"verify_entry") as check:
+        with patch("fresh_reference_gate.fresh",side_effect=lambda entries,deadline:{"found":{e["source"] for e in entries}}) as scan, patch.object(b,"verify_entry",side_effect=lambda e,*args:e) as check:
             state,info=b.execute(self.reports,None,healthy)
             self.assertEqual(state,"WAIT_PROOF")
-            self.assertEqual(scan.call_args.args[0],rows[:8])
-            self.assertEqual(info["next_index"],8)
+            self.assertEqual(scan.call_args.args[0],rows[:1])
+            self.assertEqual(info["next_index"],1)
             state,info=b.execute(self.reports,None,healthy,info)
-            self.assertEqual(scan.call_args.args[0],rows[8:16])
-            self.assertEqual(info["next_index"],16)
+            self.assertEqual(scan.call_args.args[0],rows[1:2])
+            self.assertEqual(info["next_index"],2)
             state,info=b.execute(self.reports,None,healthy,info)
-            self.assertEqual(scan.call_args.args[0],rows[16:]+rows[:4])
-            self.assertEqual(info["next_index"],4)
+            self.assertEqual(scan.call_args.args[0],rows[2:3])
+            self.assertEqual(info["next_index"],3)
             self.assertEqual(info["manifest_sha256"],pin)
-            check.assert_not_called()
+            self.assertEqual(check.call_count,3)
             self.assertFalse(list(b.approval_path(self.reports).parent.glob("*.jsonl")))
 
     def test_reference_timeout_fails_closed_and_keeps_cursor(self):
         rows=[self.row(str(i)+".jpg") for i in range(12)]
         pin=self.approve_fixture(rows)
         healthy=lambda:{r:{"state":"AKTUELLE_INDIKATOREN_UNAUFFAELLIG"} for r in self.roles}
-        with patch.object(b,"references",side_effect=TimeoutError("REFERENCE_TIME")),patch.object(b,"verify_entry") as check:
+        with patch("fresh_reference_gate.fresh",side_effect=TimeoutError("REFERENCE_TIME")),patch.object(b,"verify_entry",side_effect=lambda e,*args:e) as check:
             state,info=b.execute(self.reports,None,healthy,{"next_index":5,"manifest_sha256":pin})
             self.assertEqual(state,"RETRY")
             self.assertEqual(info["next_index"],5)
             self.assertEqual(info["phase"],"REFERENCE_SCAN")
             self.assertEqual(info["removed"],0)
-            check.assert_not_called()
+            check.assert_called_once()
             self.assertFalse(list(b.approval_path(self.reports).parent.glob("*.jsonl")))
 
     def test_cursor_from_other_manifest_not_reused(self):
         rows=[self.row(str(i)+".jpg") for i in range(12)]
         self.approve_fixture(rows)
         healthy=lambda:{r:{"state":"AKTUELLE_INDIKATOREN_UNAUFFAELLIG"} for r in self.roles}
-        with patch.object(b,"references",side_effect=lambda entries,deadline:{e["source"] for e in entries}) as scan:
+        with patch("fresh_reference_gate.fresh",side_effect=lambda entries,deadline:{"found":{e["source"] for e in entries}}) as scan,patch.object(b,"verify_entry",side_effect=lambda e,*args:e):
             b.execute(self.reports,None,healthy,{"next_index":9,"manifest_sha256":"b"*64})
+            self.assertEqual(scan.call_args.args[0],rows[:1])
+
+    def test_regular_reference_adapter_checks_complete_scope_and_final_identity(self):
+        import time
+        rows=[self.row()]
+        proof={"found":{rows[0]["source"]}}
+        with patch("fresh_reference_gate.fresh",return_value=proof) as fresh,patch(
+            "fresh_reference_gate.current",return_value=True) as current:
+            self.assertEqual(b.references(rows,time.monotonic()+35),proof["found"])
+            fresh.assert_called_once()
+            current.assert_called_once()
+            self.assertEqual(current.call_args.args[:2],(proof,rows))
+            current.return_value=False
+            with self.assertRaisesRegex(ValueError,"REFERENCE_SCOPE_CHANGED"):
+                b.references(rows,time.monotonic()+35)
+
+    def test_regular_upgrade_reuses_content_but_not_legacy_reference_cursor(self):
+        import cycle7_manifest_gate as gate
+        rows=[self.row(str(i)+".jpg") for i in range(10)]
+        p=self.reports/"dubletten_dauerbetrieb.json"
+        p.write_text(json.dumps({"updated":"now","review_batches":[{"entries":rows}]}));p.chmod(0o600)
+        b.freeze(self.reports)
+        state=self.reports/"Dubletten_Gesamtpruefung_Fortschritt.json"
+        state.write_text(json.dumps({"frozen_pin":hashlib.sha256(b.read_private(b.frozen_path(self.reports))).hexdigest(),
+             "cursor":10,"verified":rows,"blocked":{},"reference_cursor":8,"reference_blocked":[]}));state.chmod(0o600)
+        with patch.object(b,"verify_entry") as verify,patch.object(b,"references",side_effect=[{rows[0]["source"]},set()]) as scan:
+            status,info=b.prepare(self.reports,{},None)
+            self.assertEqual((status,info["reference_checked"]),("CONTINUE",8))
             self.assertEqual(scan.call_args.args[0],rows[:8])
+            status,info=b.prepare(self.reports,{},None)
+            self.assertEqual((status,info["ready_count"]),("DONE",9))
+            self.assertEqual(scan.call_args.args[0],rows[8:])
+            verify.assert_not_called()
+        raw=b.read_private(self.reports/info["manifest"])
+        self.assertTrue(gate.prepared_mode(self.reports,raw,info["manifest_sha256"]))
+        self.assertFalse(b.approval_path(self.reports).exists())
+
+    def test_regular_reference_failure_preserves_content_and_no_manifest(self):
+        row=self.row()
+        p=self.reports/"dubletten_dauerbetrieb.json"
+        p.write_text(json.dumps({"updated":"now","review_batches":[{"entries":[row]}]}));p.chmod(0o600)
+        with patch.object(b,"verify_entry",return_value=row),patch("fresh_reference_gate.fresh",side_effect=TimeoutError):
+            status,info=b.prepare(self.reports,{},None)
+        self.assertEqual((status,info["reason"],info["verified_count"]),("WAIT_PROOF","REFERENCE_CHECK_INCOMPLETE",1))
+        self.assertFalse((self.reports/"Dubletten_Gesamtcharge_Manifest.json").exists())
+        self.assertFalse(b.approval_path(self.reports).exists())
 
     def test_prepare_rejects_frozen_drift(self):
         e=self.row();base={k:v for k,v in e.items() if k!="fingerprints"}

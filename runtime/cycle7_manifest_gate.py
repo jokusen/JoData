@@ -32,10 +32,43 @@ def content(reports,entries):
     need(all(row["index"]==i and b.candidate(row["verified"])==b.candidate(entries[i]) for i,row in enumerate(rows)),"CONTENT_BINDING")
     return sha(raw),[row["verified"] for row in rows]
 
+def regular_prepared_mode(reports,raw,pin):
+    """Validate a regular completed reference checkpoint and exact subset.
+
+    This is planning evidence only. Execution always rehashes the selected
+    source and keepers and obtains fresh reference evidence before intent.
+    """
+    progress=reports/"Dubletten_Gesamtpruefung_Fortschritt.json"
+    if not os.path.lexists(progress):
+        return False
+    state=json.loads(b.read_private(progress,4*b.MAX_MANIFEST))
+    if state.get("reference_version")!=b.REFERENCE_VERSION:
+        return False
+    fpin,entries=frozen(reports)
+    need(entries is not None and state["frozen_pin"]==fpin,"REGULAR_FROZEN_DRIFT")
+    b.check_set(entries)
+    verified=state["verified"];blocked=state["blocked"]
+    need(type(state["cursor"]) is int and state["cursor"]==len(entries)
+        and isinstance(blocked,dict)
+        and all(isinstance(k,str) and k.isdecimal() and str(int(k))==k
+                and 0<=int(k)<len(entries) for k in blocked)
+        and [b.candidate(e) for e in verified]==[b.candidate(e) for i,e in enumerate(entries)
+                if str(i) not in blocked],"REGULAR_CONTENT_BINDING")
+    need(type(state.get("reference_cursor")) is int
+        and state["reference_cursor"]==len(verified),"REGULAR_REFERENCE_INCOMPLETE")
+    found=state["reference_blocked"]
+    need(isinstance(found,list) and len(found)==len(set(found))
+        and set(found)<={e["source"] for e in verified},"REGULAR_REFERENCE_BINDING")
+    manifest=b.exact_plan(raw,pin)
+    need(manifest["entries"]==[e for e in verified if e["source"] not in found],
+         "REGULAR_MANIFEST_BINDING")
+    return True
+
+
 def prepared_mode(reports,raw,pin):
     marker=reports/MARKER
     fpin,entries=frozen(reports)
-    if fpin!=PIN and not os.path.lexists(marker):return False
+    if fpin!=PIN and not os.path.lexists(marker):return regular_prepared_mode(reports,raw,pin)
     need(fpin==PIN,"CYCLE7_FROZEN_DRIFT")
     need(os.path.lexists(marker),"CYCLE7_PREPARATION_REQUIRED")
     proof=json.loads(b.read_private(marker))

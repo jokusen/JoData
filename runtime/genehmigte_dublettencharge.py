@@ -204,65 +204,22 @@ def execution_reference_byte_budget(pin):
     return 512*1024**2 if pin == LARGE_REFERENCE_MANIFEST else DEFAULT_REFERENCE_BYTES
 
 
+REFERENCE_VERSION="fresh-scope-v1"
+
+
 def references(entries,deadline,*,byte_budget=DEFAULT_REFERENCE_BYTES):
-    """Bounded literal reference check, including the actual Mixxx catalog."""
-    home=Path.home()
-    roots=[p for p in (home/"JoStage",home/"JoTasks",home/"JoHome",home/".config/vlc",
-             home/".local/share/vlc",home/".config/QLC+",home/".mixxx") if p.is_dir()]
-    if not roots:
-        raise ValueError("NO_REFERENCE_ROOTS")
-    patterns={}
-    for e in entries:
-        for value in (e["source"],Path(e["source"]).name):
-            patterns.setdefault(value.casefold(),set()).add(e["source"])
-    if not patterns:
+    """Use the same complete, fail-closed scope as fresh execution.
+
+    The legacy caller argument is retained for compatibility; it cannot
+    select a smaller scope or skip large documents.
+    """
+    import fresh_reference_gate as gate
+    if not entries:
         return set()
-    found=set();count=0;total=0
-    def error(exc):raise exc
-    for root in roots:
-        if not bv.no_link_dir(root):
-            raise ValueError("REFERENCE_ROOT_LINK")
-        device=root.stat().st_dev
-        for parent,dirs,files in os.walk(root,followlinks=False,onerror=error):
-            if time.monotonic()>=deadline:
-                raise TimeoutError("REFERENCE_TIME")
-            dirs[:]=[d for d in dirs if d not in SKIP_DIRS and not (Path(parent)/d).is_symlink()
-                     and (Path(parent)/d).stat().st_dev==device]
-            for name in files:
-                p=Path(parent)/name
-                if p.suffix.lower() not in REFERENCE_SUFFIXES:
-                    continue
-                count+=1
-                if count>30000 or total>byte_budget or time.monotonic()>=deadline:
-                    raise TimeoutError("REFERENCE_BUDGET")
-                s=p.lstat()
-                if not stat.S_ISREG(s.st_mode) or s.st_dev!=device:
-                    continue
-                if s.st_size>2*1024**2:
-                    # Same bounded scope as the existing approval path, not a global dependency proof.
-                    continue
-                with os.fdopen(os.open(p,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK),"rb") as f:
-                    if audit.inode_fields(os.fstat(f.fileno()))!=audit.inode_fields(s):
-                        raise ValueError("REFERENCE_CHANGED")
-                    raw=f.read(2*1024**2+1)
-                    if len(raw)!=s.st_size or audit.inode_fields(os.fstat(f.fileno()))!=audit.inode_fields(s):
-                        raise ValueError("REFERENCE_CHANGED")
-                total+=len(raw)
-                text=raw.decode("utf-8",errors="replace").casefold()
-                for needle, paths in patterns.items():
-                    if time.monotonic()>=deadline:
-                        raise TimeoutError("REFERENCE_TIME")
-                    if needle in text:
-                        found.update(paths)
-    db=home/".mixxx/mixxxdb.sqlite"
-    with closing(sqlite3.connect(db.as_uri()+"?mode=ro",uri=True,timeout=4)) as conn:
-        for (location,) in conn.execute("SELECT location FROM track_locations"):
-            if time.monotonic()>=deadline:
-                raise TimeoutError("REFERENCE_DB_TIME")
-            if isinstance(location,str):
-                for value in (location.casefold(),Path(location).name.casefold()):
-                    found.update(patterns.get(value,()))
-    return found
+    proof=gate.fresh(entries,min(deadline,time.monotonic()+gate.MAX_SECONDS))
+    if not gate.current(proof,entries,deadline):
+        raise ValueError("REFERENCE_SCOPE_CHANGED")
+    return proof["found"]
 
 
 def prepare(reports,progress,mounted, *, report_source=None, protected=()):
@@ -309,12 +266,20 @@ def prepare(reports,progress,mounted, *, report_source=None, protected=()):
         checked=state.get("reference_cursor",0)
         found=set(state.get("reference_blocked",[]))
         verified=state["verified"]
-        if not 0<=checked<=len(verified):
+        if type(checked) is not int or not 0<=checked<=len(verified):
             raise ValueError("REFERENCE_CURSOR")
+        if state.get("reference_version")!=REFERENCE_VERSION:
+            # Old partial reference observations used a smaller scope.
+            # Discard only those observations, not the verified content.
+            checked=0;found=set()
+            state.update(reference_version=REFERENCE_VERSION,reference_cursor=0,reference_blocked=[])
         if checked<len(verified):
             window=verified[checked:checked+8]
             try:
-                found.update(references(window,time.monotonic()+35))
+                hits=references(window,time.monotonic()+35)
+                if not hits<={e["source"] for e in window}:
+                    raise ValueError("REFERENCE_MATCH_SCOPE")
+                found.update(hits)
             except (OSError,ValueError,sqlite3.Error,subprocess.SubprocessError):
                 return "WAIT_PROOF",{**result,"reason":"REFERENCE_CHECK_INCOMPLETE","reference_checked":checked}
             checked+=len(window)
@@ -330,12 +295,28 @@ def prepare(reports,progress,mounted, *, report_source=None, protected=()):
         raw=(json.dumps({"schema":"jodata-duplicate-batch-v1","entries":allowed},sort_keys=True)+"\n").encode()
         pin=hashlib.sha256(raw).hexdigest()
         manifest=exact_plan(raw,pin)
+        import cycle7_manifest_gate as gate
+        if not gate.regular_prepared_mode(reports,raw,pin):
+            raise ValueError("FRESH_PREPARATION_REQUIRED")
         fd=os.open(path,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600)
         with os.fdopen(fd,"wb") as f:f.write(raw);f.flush();os.fsync(f.fileno())
     return "DONE",{**result,"manifest":path.name,"manifest_sha256":pin,
                    "ready_count":len(manifest["entries"]),
                    "ready_bytes":sum(e["allocated_bytes"] for e in manifest["entries"]),
                    "execution_requires_explicit_approval":True}
+
+
+def strict_execution_mode(reports,raw,pin):
+    """All active approvals use the full fresh gate; never downgrade.
+
+    Legacy completed approvals remain readable. Recovery of an interrupted
+    attempt still requires an independently validated preparation record.
+    """
+    import cycle7_manifest_gate as gate
+    prepared=gate.prepared_mode(reports,raw,pin)
+    if not prepared and recovery_authority(reports,pin,exact_plan(raw,pin)["entries"]):
+        raise ValueError("RECOVERY_REQUIRES_STRICT_REFERENCE")
+    return True
 
 
 def execute(reports,mounted,health,progress=None):
@@ -349,7 +330,7 @@ def execute(reports,mounted,health,progress=None):
            "approval_path","read_private","exact_plan","recovery_authority","effective_journal",
            "verify_entry","execution_reference_byte_budget","references","baseline","source_root")
     adapter=SimpleNamespace(**{name:globals()[name] for name in names},
-        strict_mode=cycle7.prepared_mode,io_reason=review.io_reason,
+        strict_mode=strict_execution_mode,io_reason=review.io_reason,
         fresh_reference=gate.fresh,current_reference=gate.current,
         prepared_manifest_path=lambda r:r/"Dubletten_Gesamtcharge_Manifest.json",
         healthy_state="AKTUELLE_INDIKATOREN_UNAUFFAELLIG",

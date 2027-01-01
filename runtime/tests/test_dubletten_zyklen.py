@@ -33,7 +33,8 @@ class CycleTests(unittest.TestCase):
             p.chmod(0o600)
     def old(self,rows,count=None):
         p,pin=self.manifest(self.reports,rows)
-        z.register(self.reports,p,pin)
+        with patch("cycle7_manifest_gate.prepared_mode",return_value=True):
+            z.register(self.reports,p,pin)
         self.receipts(self.reports,pin,rows,count)
         return p,pin
     def report(self,rows):
@@ -61,7 +62,8 @@ class CycleTests(unittest.TestCase):
         self.assertEqual(z.execute(self.reports,None,lambda:{})[0],"WAIT_APPROVAL")
         with self.assertRaises(ValueError):z.register(self.reports,old,pin)
         p,newpin=self.manifest(child,[self.row("new.jpg")])
-        z.register(self.reports,p,newpin)
+        with patch("cycle7_manifest_gate.prepared_mode",return_value=True):
+            z.register(self.reports,p,newpin)
         self.assertEqual(b.approval.read_envelope(b.approval_path(child),max_manifest_bytes=b.MAX_MANIFEST)[0],newpin)
         self.assertEqual(b.approval.read_envelope(b.approval_path(self.reports),max_manifest_bytes=b.MAX_MANIFEST)[0],pin)
         self.receipts(child,newpin,[self.row("new.jpg")])
@@ -172,6 +174,27 @@ class CycleTests(unittest.TestCase):
         p,pin=self.manifest(self.reports,[row])
         with self.assertRaisesRegex(ValueError,"EMPTY_CYCLE_HAS_AUTHORITY"):
             z.register(self.reports,p,pin)
+
+    def test_regular_registration_requires_fresh_preparation_and_exact_subset(self):
+        rows=[self.row(),self.row("y.jpg")]
+        self.report(rows)
+        path,pin=self.manifest(self.reports,rows)
+        with self.assertRaisesRegex(ValueError,"FRESH_PREPARATION_REQUIRED"):
+            z.register(self.reports,path,pin)
+        path.unlink()
+        with patch.object(b,"verify_entry",side_effect=rows),patch.object(b,"references",return_value={rows[0]["source"]}):
+            state,info=z.prepare(self.reports,{},None)
+        self.assertEqual((state,info["ready_count"]),("DONE",1))
+        path=self.reports/info["manifest"];pin=info["manifest_sha256"]
+        self.assertFalse(b.approval_path(self.reports).exists())
+        z.register(self.reports,path,pin)
+        raw=b.read_private(path)
+        self.assertEqual(b.approval.read_envelope(b.approval_path(self.reports),max_manifest_bytes=b.MAX_MANIFEST),(pin,raw))
+        progress=self.reports/z.PROGRESS
+        data=json.loads(progress.read_text());data["reference_blocked"]=[]
+        progress.write_text(json.dumps(data))
+        with self.assertRaisesRegex(ValueError,"REGULAR_MANIFEST_BINDING"):
+            b.strict_execution_mode(self.reports,raw,pin)
 
     def test_register_rejects_non_active_manifest(self):
         p,pin=self.manifest(self.reports,[self.row()])
