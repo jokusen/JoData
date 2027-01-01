@@ -272,7 +272,8 @@ def register(reports,manifest,pin):
     raw=batch.read_private(prepared)
     entries=batch.exact_plan(raw,pin)["entries"]
     import cycle7_manifest_gate as gate
-    gate.prepared_mode(current,raw,pin)
+    if not gate.prepared_mode(current,raw,pin):
+        raise ValueError("FRESH_PREPARATION_REQUIRED")
     if any(e["source"] in protected for e in entries):
         raise ValueError("PREVIOUS_CYCLE_PATH")
     batch.approval.register(current,prepared,pin,validate=batch.exact_plan,
