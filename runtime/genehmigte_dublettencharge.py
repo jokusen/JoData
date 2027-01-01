@@ -72,26 +72,69 @@ def journal_path(reports,pin,index):
 from jodata_core.approval_io import journal_events
 
 
-def recovery_plan(reports,raw,pin,original_pin,entries):
-    """Use the pinned portable validator with the private, identity-checked journal adapter."""
+MAX_RECOVERY_GRANTS = 128
+
+
+def recovery_plan(reports,raw,pin,original_pin,entries,*,previous_pin=None,attempts=None):
+    """Validate against private journals and the authenticated per-index history."""
     from jodata_core.recovery_plan import recovery_plan as validate
     return validate(raw,pin,original_pin,entries,
-                    lambda p,i:journal_events(journal_path(reports,p,i),p,i))
+                    lambda p,i:journal_events(journal_path(reports,p,i),p,i),
+                    previous_pin=previous_pin,attempts=attempts)
+
+
+def recovery_grant_path(reports,number):
+    first=recovery_approval_path(reports)
+    if type(number) is not int or not 1<=number<=MAX_RECOVERY_GRANTS:
+        raise ValueError("RECOVERY_LIMIT")
+    if number==1:
+        return first
+    return first.with_name(f"{first.stem}.{number:03d}{first.suffix}")
+
+
+def recovery_history(reports,original_pin,entries):
+    """Replay immutable grants in order, rejecting gaps and ambiguous names."""
+    first=recovery_approval_path(reports)
+    folder=first.parent
+    try:
+        folder.lstat()
+    except FileNotFoundError:
+        return {},None,0
+    if not bv.no_link_dir(folder):
+        raise ValueError("AUDIT_DIR")
+    numbers=set()
+    for path in folder.iterdir():
+        if path==first:
+            numbers.add(1)
+        elif path.name.startswith(first.stem+".") and path.name.endswith(first.suffix):
+            match=re.fullmatch(re.escape(first.stem)+r"\.([0-9]{3})\.json",path.name)
+            if not match or not 2<=int(match[1])<=MAX_RECOVERY_GRANTS:
+                raise ValueError("RECOVERY_SEQUENCE")
+            numbers.add(int(match[1]))
+    if numbers!=set(range(1,len(numbers)+1)):
+        raise ValueError("RECOVERY_SEQUENCE")
+    selected={};previous=None;seen={original_pin}
+    for number in sorted(numbers):
+        path=recovery_grant_path(reports,number)
+        env=approval.read_envelope(path,max_manifest_bytes=MAX_MANIFEST)
+        if env is None or env[0] in seen:
+            raise ValueError("RECOVERY_APPROVAL_INVALID")
+        pin,raw=env
+        update=recovery_plan(reports,raw,pin,original_pin,entries,
+                             previous_pin=previous,attempts=selected)
+        selected.update(update)
+        seen.add(pin)
+        previous=pin
+    return selected,previous,len(numbers)
 
 
 def recovery_authority(reports,original_pin,entries):
-    path=recovery_approval_path(reports)
-    if not os.path.lexists(path):
-        return {}
-    env=approval.read_envelope(path,max_manifest_bytes=MAX_MANIFEST)
-    if env is None:
-        raise ValueError("RECOVERY_APPROVAL_INVALID")
-    return recovery_plan(reports,env[1],env[0],original_pin,entries)
+    return recovery_history(reports,original_pin,entries)[0]
 
 
 def effective_journal(reports,pin,index,recovery):
-    # Old INTENT is preserved. Only a separate, valid new grant can select
-    # a new journal. A second ambiguous INTENT remains blocked.
+    # Every old INTENT remains immutable. Only the latest validated grant
+    # for this index can select a separate journal.
     attempt_pin=recovery.get(index,pin)
     return attempt_pin,journal_path(reports,attempt_pin,index)
 

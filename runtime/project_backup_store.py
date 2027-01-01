@@ -134,13 +134,22 @@ def _digest(path, *, expected=None, copy_to=None):
 
 
 def _capture(source, store, entry):
-    objects = store / "objects"
+    objects = _physical(store / "objects")
+    original = source / _safe_relative(entry["path"])
+    sha, size = _digest(original, expected=entry["identity"])
+    if size != entry["size"]:
+        raise ValueError("capture size changed")
+    destination = _physical(objects / sha)
+    if destination.exists():
+        if _digest(destination) != (sha, size):
+            raise ValueError("existing object is corrupt")
+        return {"path": entry["path"], "size": size, "sha256": sha}, False
     temporary = objects / (".tmp-" + uuid.uuid4().hex)
     try:
         fd = os.open(temporary, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
         with os.fdopen(fd, "wb") as output:
-            sha, size = _digest(source / _safe_relative(entry["path"]),
-                                expected=entry["identity"], copy_to=output)
+            if _digest(original, expected=entry["identity"], copy_to=output) != (sha, size):
+                raise ValueError("source changed between capture reads")
             output.flush()
             os.fsync(output.fileno())
         destination = objects / sha
@@ -163,7 +172,7 @@ def _validate_entries(entries):
         relative = _safe_relative(entry["path"])
         if relative in seen or not re.fullmatch("[0-9a-f]{64}", entry["sha256"]):
             raise ValueError("duplicate path or invalid digest")
-        if not isinstance(entry["size"], int) or entry["size"] < 0:
+        if type(entry["size"]) is not int or entry["size"] < 0:
             raise ValueError("invalid size")
         seen.add(relative)
 
@@ -253,8 +262,9 @@ def run_slice(source, store, project, progress, *, max_files=64,
         config['store_generation'] = store_generation
     def save_checkpoint(value):
         raw = _json_bytes(value)
-        if store_generation is not None and len(raw) > 32*1024**2:
-            raise ValueError('HDD checkpoint metadata budget exceeded')
+        if len(raw) > 32*1024**2:
+            raise ValueError('HDD checkpoint metadata budget exceeded' if store_generation is not None
+                             else 'checkpoint metadata budget exceeded')
         _write(checkpoint, raw)
     state, published = None, False
     deadline = time.monotonic() + seconds
@@ -312,10 +322,21 @@ def run_slice(source, store, project, progress, *, max_files=64,
                 "omissions": state["scan"]["omissions"], "exclusions": list(exclusions),
                 "restore_verified": True, "local_only": True}
         manifests = list_manifests(store, project)
-        matching = next((p for p in reversed(manifests)
-                         if (lambda d: d.get("files") == data["files"] and
-                             d.get("omissions") == data["omissions"] and
-                             d.get("exclusions") == data["exclusions"])(json.loads(p.read_text(encoding="utf-8")))), None)
+        # The cloud adapter selects the latest manifest. Reverting to an older
+        # file set needs a fresh current manifest, but reuses the same objects.
+        matching = None
+        if manifests:
+            latest = manifests[-1]
+            previous = json.loads(latest.read_text(encoding="utf-8"))
+            generation = previous.get("generation")
+            if (isinstance(generation, str) and re.fullmatch('[0-9a-f]{32}', generation)
+                    and latest.name.endswith('-' + generation + '.json')
+                    and previous.get('restore_verified') is True
+                    and previous.get('local_only') is True
+                    and all(previous.get(k) == data[k] for k in
+                            ('schema', 'project', 'source', 'files', 'omissions', 'exclusions'))):
+                _validate_entries(previous['files'])
+                matching = latest
         manifest = matching or store / "manifests" / project / (f"{time.time_ns()}-{state['runid']}.json")
         shutil.rmtree(root)  # Only the exact private temporary restore created above.
         if matching is None:

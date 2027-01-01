@@ -102,7 +102,17 @@ class JobSafety(unittest.TestCase):
                         'external_verified':True,'restore_verified':True,'archive_bytes':4}
             fake=types.SimpleNamespace(build_pack=pack,upload=upload,ResourceLimit=type('ResourceLimit',(ValueError,),{}))
             partition=jobs.partition_files
-            with patch.dict(sys.modules,{'project_backup_cloud':fake}),patch.object(jobs,'STORE',store),patch.object(jobs,'REPORTS',reports),patch.object(jobs,'own_client_ready',return_value=True),patch.object(jobs,'media_ready',return_value=None),patch.object(jobs,'partition_files',side_effect=lambda rows,**kw:partition(rows,limit=1)):
+            import project_backup_budget as budget
+            # This fixture exercises the real admission calculation, not an
+            # external du process or host free-space-dependent assertion.
+            def fixture_du(argv, *, text, timeout):
+                self.assertEqual(argv, ['du','-s','-B1',str(store)])
+                self.assertIs(text, True)
+                self.assertEqual(timeout, 10)
+                allocated = sum(p.stat().st_blocks * 512
+                                for p in (store, *store.rglob('*')))
+                return f'{allocated}\t{store}\n'
+            with patch.dict(sys.modules,{'project_backup_cloud':fake}),patch.object(jobs,'STORE',store),patch.object(jobs,'REPORTS',reports),patch.object(jobs,'own_client_ready',return_value=True),patch.object(jobs,'media_ready',return_value=None),patch.object(jobs,'partition_files',side_effect=lambda rows,**kw:partition(rows,limit=1)),patch.object(budget.subprocess,'check_output',side_effect=fixture_du) as measure,patch.object(budget.shutil,'disk_usage',return_value=types.SimpleNamespace(free=budget.DISK_RESERVE+budget.STORE_CEILING)):
                 progress={}
                 pinned_generation=None
                 for i in range(6):
@@ -118,6 +128,7 @@ class JobSafety(unittest.TestCase):
                 self.assertEqual((result['parts'],result['files']),(3,3))
                 self.assertEqual(result['generation'],pinned_generation)
                 self.assertTrue(result['external_verified'])
+                self.assertGreater(measure.call_count,0)
 
     @unittest.skipUnless(AVAILABLE,'adapter pending')
     def test_status_distinguishes_verified_cloud_from_oauth_wait(self):

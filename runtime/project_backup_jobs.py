@@ -181,15 +181,16 @@ def run(project, progress):
     if source.resolve() != source or source.stat().st_dev != HOME.stat().st_dev:
         return publish(project, 'WAIT_MEDIA', {'reason': 'source identity changed'})
     # One 512-MiB file can exceed the nominal wall budget; service has 116s hard bound.
+    import project_backup_budget as budget
     options = {}
+    slice_bytes = 512*budget.MIB
+    capacity = budget.admission(STORE, HOME, budget.project_peak(slice_bytes))
+    if not capacity['allowed']:
+        return budget.wait_result(progress, capacity)
     if _ACTIVE_ROLE is not None:
-        import project_backup_budget as budget
-        capacity = budget.admission(STORE, HOME, 512*1024**2 + 96*1024**2)
-        if not capacity['allowed']:
-            return budget.wait_result(progress, capacity)
         options['store_generation'] = _ACTIVE_ROLE.generation
     state, result = engine.run_slice(source, STORE, project, progress, max_files=2048,
-                                    max_bytes=512*1024**2, seconds=15, exclusions=exclusions, **options)
+                                    max_bytes=slice_bytes, seconds=15, exclusions=exclusions, **options)
     if _ACTIVE_ROLE is not None and role.require(STORE) != _ACTIVE_ROLE:
         return 'WAIT_RESOURCES', {**progress, 'reason': 'HDD_ROLE_CHANGED'}
     if state == 'DONE':
@@ -573,13 +574,12 @@ def cloud_run(project, progress):
         if previous.get('generation')==generation and previous.get('external_verified') is True:
             return 'DONE',previous
     layout_path=STORE/'manifests'/project/'cloud-layout'/(generation+'.json')
-    if hdd:
+    if hdd and manifest.stat().st_size > 4*1024**2:
+        return 'WAIT_RESOURCES', {**progress, 'reason': 'HDD_CLOUD_MANIFEST_LIMIT'}
+    if not reserve_mode:
         import project_backup_budget as budget
-        if manifest.stat().st_size > 4*1024**2:
-            return 'WAIT_RESOURCES', {**progress, 'reason': 'HDD_CLOUD_MANIFEST_LIMIT'}
-        # Cloud layout can add a full set of chunks for oversized objects.
-        growth = 0 if layout_path.exists() else sum(r['size'] for r in data['files'] if r['size']>32*1024**2)
-        cap = budget.admission(STORE, HOME, growth + 96*1024**2)
+        peak = 96*budget.MIB if layout_path.exists() else budget.layout_peak(data['files'])
+        cap = budget.admission(STORE, HOME, peak)
         if not cap['allowed']:
             return budget.wait_result(progress, cap)
     if layout_path.exists():
@@ -613,8 +613,12 @@ def cloud_run(project, progress):
     info={'project':project,'generation':generation,'part':index,'parts':len(parts),'external_verified':False,'attempts':attempts,'layout_version':2}
     if attempts>=3:return 'WAIT_PROOF',{**info,'reason':'Drei begrenzte Versuche; lokale Pruefung erforderlich'}
     part_generation=hashlib.sha256(f'{generation}:layout-v2:{index}'.encode()).hexdigest()[:32]
-    part_manifest=private(STORE/'manifests'/project/'parts'/generation/'layout-v2')/f'{index}.json'
+    part_folder=STORE/'manifests'/project/'parts'/generation/'layout-v2'
+    part_manifest=engine._physical(part_folder/f'{index}.json')
     if not part_manifest.exists():
+        if reserve_mode:
+            return 'WAIT_RESOURCES',{**info,'reason':reason}
+        private(part_folder)
         part_data={**layout,'files':parts[index],'generation':part_generation,'parent_generation':generation,
                    'part_index':index,'parts_total':len(parts),'coverage_scope':'PART_OF_PROJECT_GENERATION',
                    'parent_manifest_sha256':digest(manifest)}

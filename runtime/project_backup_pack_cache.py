@@ -63,7 +63,8 @@ def lock_ok(lock, reports):
 def approved(reports):
     try:
         g,_ = read_json(reports/"transport-cache-approval.json", 2048)
-        return g == GRANT and type(g["enabled"]) is bool and type(g["max_packs_per_tick"]) is int
+        return (g == GRANT and type(g["enabled"]) is bool
+                and type(g["max_packs_per_tick"]) is int and type(g["max_archive_bytes"]) is int)
     except (OSError,ValueError,TypeError,KeyError):
         return False
 
@@ -84,11 +85,11 @@ def verify_local(store, reports, project, pack, deadline):
         need(count <= 4096 and time.monotonic() < deadline)
         if p.is_symlink() or p.parent.is_symlink() or p.parent.parent.is_symlink():
             continue
-        m,_ = read_json(p)
+        m,mhash = read_json(p)
         if m.get("generation") == generation:
-            matches.append((p,m))
+            matches.append((p,m,mhash))
     need(len(matches)==1)
-    mp,m = matches[0]
+    mp,m,mhash = matches[0]
     parent = m.get("parent_generation")
     idx = m.get("part_index")
     need(isinstance(parent,str) and re.fullmatch("[0-9a-f]{32}",parent) is not None
@@ -126,7 +127,7 @@ def verify_local(store, reports, project, pack, deadline):
     need(type(files) is list and 0 < len(files)<=1024
          and all(type(e.get("size")) is int for e in files)
          and sum(e["size"] for e in files)<=MAX_SOURCE
-         and receipt.get("files")==len(files))
+         and type(receipt.get("files")) is int and receipt.get("files")==len(files))
     cas._validate_entries(files)
     need(cas._digest(pack, expected=cas._identity(initial))==(receipt.get("sha256"),initial.st_size))
     expected={e["sha256"]:e["size"] for e in files}
@@ -162,7 +163,7 @@ def verify_local(store, reports, project, pack, deadline):
         source_identities[obj]=identity(st)
     need(time.monotonic()<deadline and identity(pack.lstat())==identity(initial))
     return dict(pack=pack, identity=identity(initial), receipt=receipt, receipt_path=rp,
-                receipt_hash=rhash, manifest_path=mp, manifest=m, parent_path=parents[0][0],
+                receipt_hash=rhash, manifest_path=mp, manifest=m, manifest_hash=mhash, parent_path=parents[0][0],
                 parent_hash=parents[0][2], source_identities=source_identities, allocated=initial.st_blocks*512)
 
 from jodata_core.site_config import local as _site_config
@@ -240,8 +241,7 @@ def reclaim_one(store,reports,project,lock,*,probe=remote_probe,pack=None):
     try:
         lock_ok(lock,reports)
         import project_backup_role as role
-        if store == role.STORE:
-            role.require(store)
+        active_role = role.require(store) if store == role.STORE else None
         need(journal_clear(reports))
         root=physical(store/"packs"/project)
         if not root.is_dir():
@@ -259,8 +259,9 @@ def reclaim_one(store,reports,project,lock,*,probe=remote_probe,pack=None):
         lock_ok(lock,reports)
         need(approved(reports))
         current,h=read_json(e["receipt_path"])
-        manifest,_=read_json(e["manifest_path"])
-        need(h==e["receipt_hash"] and current==e["receipt"] and manifest==e["manifest"])
+        manifest,mhash=read_json(e["manifest_path"])
+        need(h==e["receipt_hash"] and current==e["receipt"] and manifest==e["manifest"]
+             and mhash==e["manifest_hash"]) 
         _,parent_hash=read_json(e["parent_path"], PARENT_LIMIT)
         need(parent_hash==e["parent_hash"])
         need(all(identity(p.lstat())==v for p,v in e["source_identities"].items()))
@@ -285,30 +286,39 @@ def reclaim_one(store,reports,project,lock,*,probe=remote_probe,pack=None):
             jfd=os.open(journal,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
             try:os.fsync(jfd)
             finally:os.close(jfd)
+        need(journal_clear(reports) and approved(reports))
+        if store == role.STORE:
+            need(role.require(store) == active_role)
         need(unused(pick) and time.monotonic() < e["deadline"])
-        record(".intent.json",dict(audit,state="INTENT"))
+        intent = dict(audit,state="INTENT")
+        record(".intent.json",intent)
         need(approved(reports) and time.monotonic()<e["deadline"])
         if store == role.STORE:
-            role.require(store)
+            need(role.require(store) == active_role)
         # Scope is one exact regular, single-link file in an already opened cache directory.
         fd=os.open(root,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW|os.O_CLOEXEC)
         try:
             need(os.path.samestat(os.fstat(fd),root.lstat()))
             need(read_json(e["receipt_path"])[1] == e["receipt_hash"])
-            need(read_json(e["manifest_path"])[0] == e["manifest"])
+            need(read_json(e["manifest_path"]) == (e["manifest"], e["manifest_hash"]))
             need(read_json(e["parent_path"], PARENT_LIMIT)[1] == e["parent_hash"])
             need(unused(pick))
             lock_ok(lock, reports)
+            need(read_json(journal/(key+'.intent.json'),8192)[0] == intent)
+            need(not os.path.lexists(journal/(key+'.done.json')))
+            need(all(identity(physical(p).lstat()) == v for p,v in e["source_identities"].items()))
+            need(os.path.samestat(os.fstat(fd),physical(root).lstat()))
+            if store == role.STORE:
+                need(role.require(store) == active_role)
             need(approved(reports) and time.monotonic() < e["deadline"])
-            need(all(identity(p.lstat()) == v for p,v in e["source_identities"].items()))
-            need(identity(os.stat(pick.name,dir_fd=fd,follow_symlinks=False))==e["identity"])
+            need(identity(os.stat(pick.name,dir_fd=fd,follow_symlinks=False))==e["identity"]) 
             os.unlink(pick.name,dir_fd=fd)
             os.fsync(fd)
         finally:
             os.close(fd)
         record(".done.json",dict(audit,state="REMOVED",removed_unix=int(time.time())))
         return e["allocated"]
-    except (OSError,ValueError,KeyError,TypeError,AttributeError,tarfile.TarError,subprocess.SubprocessError):
+    except (OSError,ValueError,KeyError,TypeError,AttributeError,RuntimeError,EOFError,tarfile.TarError,subprocess.SubprocessError):
         return 0
 
 
