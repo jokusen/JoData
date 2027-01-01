@@ -263,11 +263,27 @@ def hash_slice(db, role, medium, progress, *, ready=analysis_pressure_reason):
     # Budget is per tick. A complete SHA-256 is persisted per file only.
     max_size = 2 * GIB
     remaining = max_size
+    # Match the existing migration reader's conservative self-I/O hint.
+    # Initial admission, unknown/peer pressure and all non-I/O reasons still
+    # stop the slice. Only positive work committed during this exact tick
+    # can permit another bounded read, never a previously saved counter.
+    import migration_hash as mh
+    io_baseline = mh.own_io_sample()
+    committed_bytes = 0
+
+    def read_pressure(size):
+        why = ready()
+        if (why == "IO_PRESSURE" and io_baseline is not None
+                and committed_bytes > 0 and type(size) is int and size >= 0
+                and max_size - remaining + size <= mh.SLICE
+                and mh.own_io_window(baseline=io_baseline)):
+            return None
+        return why
     rows = catalog_rows(db, roots, cursor, 160, collisions=True)
     priority_rows = [] if cursor else large_cross_disk_candidates(db, roots)
     work = [(True, row) for row in priority_rows] + [(False, row) for row in rows]
     for priority, (rid, path, root, device, size, mtime) in work:
-        why=ready()
+        why=read_pressure(size)
         if why:
             return "WAIT_RESOURCES", {"cursor": cursor, **stats, "reason": why}
         if priority and remaining - size < GIB:
@@ -288,7 +304,7 @@ def hash_slice(db, role, medium, progress, *, ready=analysis_pressure_reason):
                     break
                 if mounted(role) != medium:
                     return "WAIT_MEDIA", {"cursor": cursor, **stats}
-                why=ready()
+                why=read_pressure(size)
                 if why:
                     return "WAIT_RESOURCES", {"cursor": cursor, **stats, "reason": why}
                 remaining -= size
@@ -302,6 +318,7 @@ def hash_slice(db, role, medium, progress, *, ready=analysis_pressure_reason):
                     space_optimizer.save_cached(db, info, sample, digest)
                     db.commit()
                     stats["confirmed"] += 1
+                    committed_bytes += size
         if not priority:
             stats["examined"] += 1
             cursor = rid

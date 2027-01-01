@@ -47,6 +47,42 @@ class CooperativeAnalysis(unittest.TestCase):
             self.assertEqual((state,p["cursor"],p["confirmed"],p["unread"]),("WAIT_RESOURCES",11,4,0))
             read.assert_called_once()
 
+    def hash_pressure_fixture(self, reasons, *, own=True, second_size=3, baseline=(1,2,3,4), cache=None):
+        """Model the real read/commit boundary; no pressure or file access on host."""
+        import migration_hash as mh
+        rows=[self.rows[0],(*self.rows[1][:4],second_size,self.rows[1][5])]
+        with patch.object(t,"roots_for",return_value=[str(self.root)]),patch.object(t.space_optimizer,"setup"),patch.object(t,"catalog_rows",return_value=rows),patch.object(t.space_optimizer,"current_record",return_value={}),patch.object(t.space_optimizer,"load_cached",return_value=(None,cache)),patch.object(t,"mounted",return_value=self.medium),patch.object(t.space_optimizer,"full_digest",return_value="a"*64) as read,patch.object(t.space_optimizer,"save_cached"),patch.object(mh,"own_io_sample",return_value=baseline),patch.object(mh,"own_io_window",return_value=own) as window:
+            gate=Mock(side_effect=reasons)
+            state,p=t.hash_slice(self.db,"fixture",self.medium,{"cursor":10,"confirmed":3},ready=gate)
+            return state,p,read.call_count,window.call_count
+
+    def test_hash_own_pressure_continues_after_fresh_committed_read(self):
+        state,p,reads,windows=self.hash_pressure_fixture([None,None,"IO_PRESSURE","IO_PRESSURE"])
+        self.assertEqual((state,p["confirmed"],reads,windows),("DONE",5,2,2))
+
+    def test_hash_own_pressure_never_admits_initial_slice_from_old_counter(self):
+        state,p,reads,windows=self.hash_pressure_fixture(["IO_PRESSURE"])
+        self.assertEqual((state,p["cursor"],reads,windows),("WAIT_RESOURCES",10,0,0))
+
+    def test_hash_own_pressure_never_ignores_peer_or_unknown_pressure(self):
+        for reason,own in (("IO_PRESSURE",False),("IO_PRESSURE_UNKNOWN",True),("MEMORY",True)):
+            state,p,reads,_=self.hash_pressure_fixture([None,None,reason],own=own)
+            self.assertEqual((state,p["cursor"],p["confirmed"],reads,p["reason"]),
+                             ("WAIT_RESOURCES",11,4,1,reason))
+
+    def test_hash_own_pressure_never_expands_bounded_read_window(self):
+        import migration_hash as mh
+        state,p,reads,windows=self.hash_pressure_fixture([None,None,"IO_PRESSURE"],second_size=mh.SLICE)
+        self.assertEqual((state,p["cursor"],p["confirmed"],reads,windows),("WAIT_RESOURCES",11,4,1,0))
+
+    def test_hash_own_pressure_never_admits_without_same_tick_baseline(self):
+        state,p,reads,windows=self.hash_pressure_fixture([None,None,"IO_PRESSURE"],baseline=None)
+        self.assertEqual((state,p["cursor"],reads,windows),("WAIT_RESOURCES",11,1,0))
+
+    def test_hash_own_pressure_cached_file_is_not_fresh_read_evidence(self):
+        state,p,reads,windows=self.hash_pressure_fixture([None,"IO_PRESSURE"],cache="a"*64)
+        self.assertEqual((state,p["cursor"],p["cached"],reads,windows),("WAIT_RESOURCES",11,1,0,0))
+
     def test_hash_pressure_between_identity_and_content(self):
         with patch.object(t,"roots_for",return_value=[str(self.root)]),patch.object(t.space_optimizer,"setup"),patch.object(t,"catalog_rows",return_value=self.rows),patch.object(t.space_optimizer,"current_record",return_value={}),patch.object(t.space_optimizer,"load_cached",return_value=(None,None)),patch.object(t,"mounted",return_value=self.medium),patch.object(t.space_optimizer,"full_digest") as read:
             state,p=t.hash_slice(self.db,"fixture",self.medium,{"cursor":10},ready=Mock(side_effect=[None,"IO_PRESSURE"]))
