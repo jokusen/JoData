@@ -194,6 +194,62 @@ class ExecutionTests(unittest.TestCase):
         self.assertTrue(info['interrupted_receipts_fresh'])
         self.assertTrue(self.src.exists())
 
+    def _assert_directory_diagnosis_survives(self,error):
+        @contextmanager
+        def fail_journal_sync(root,folder,device):
+            if folder == self.journals:
+                raise error
+            with scoped(root,folder,device) as fd:
+                yield fd
+        with patch.object(self.adapter.autopilot,"scoped_directory",fail_journal_sync):
+            state,first=self.run_execute()
+        self.assertEqual(state,'WAIT_PROOF')
+        expected=first['interrupted_receipts'][0]
+        self.assertEqual(expected['diagnostic']['code'],str(error))
+        self.assertEqual(expected['diagnostic']['phase'],'INTENT_DIRECTORY_SYNC')
+        self.assertEqual(self.events(),['INTENT'])
+        old=self.receipt().read_bytes()
+        self.verify.reset_mock()
+        # Test both ordinary continuation and independent stale wait paths.
+        state,ordinary=self.run_execute(first)
+        self.assertEqual(state,'WAIT_PROOF')
+        self.assertEqual(ordinary['interrupted_receipts'],[expected])
+        self.adapter.io_reason=lambda:'IO_PRESSURE'
+        state,waiting=self.run_execute(first)
+        self.assertEqual(state,'WAIT_RESOURCES')
+        self.assertFalse(waiting['interrupted_receipts_fresh'])
+        self.assertEqual(waiting['interrupted_receipts'],[expected])
+        self.adapter.io_reason=lambda:None
+        state,rechecked=self.run_execute(waiting)
+        self.assertEqual(state,'WAIT_PROOF')
+        self.assertTrue(rechecked['interrupted_receipts_fresh'])
+        self.assertEqual(rechecked['interrupted_receipts'],[expected])
+        self.verify.assert_not_called()
+        self.assertEqual(self.receipt().read_bytes(),old)
+        self.assertEqual(self.src.read_bytes(),b'only synthetic test data')
+        self.assert_keepers()
+
+    def test_directory_device_changed_diagnosis_retained(self):
+        self._assert_directory_diagnosis_survives(OSError("directory device changed"))
+
+    def test_invalid_directory_scope_diagnosis_retained(self):
+        self._assert_directory_diagnosis_survives(ValueError("Invalid directory scope"))
+
+    def test_unrecognized_diagnostic_text_dropped_in_both_paths(self):
+        self.current.side_effect=[True,False]
+        _,info=self.run_execute()
+        row=info['interrupted_receipts'][0]
+        row['diagnostic']['code']="unrecognized private diagnostic"
+        self.adapter.io_reason=lambda:'IO_PRESSURE'
+        state,waiting=self.run_execute(info)
+        self.assertEqual(state,'WAIT_RESOURCES')
+        self.assertNotIn('diagnostic',waiting['interrupted_receipts'][0])
+        self.adapter.io_reason=lambda:None
+        state,ordinary=self.run_execute(info)
+        self.assertEqual(state,'WAIT_PROOF')
+        self.assertNotIn('diagnostic',ordinary['interrupted_receipts'][0])
+        self.assertTrue(self.src.exists())
+
     def test_mismatched_progress_manifest_cannot_attribute_diagnostic(self):
         self.current.side_effect=[True,False]
         _,info=self.run_execute()
