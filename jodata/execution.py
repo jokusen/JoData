@@ -10,11 +10,84 @@ from collections import Counter
 from contextlib import ExitStack
 from pathlib import Path
 import json
+import hashlib
+import re
 import os
 import sqlite3
 import stat
 import subprocess
 import time
+
+def receipt_observation(adapter, receipt, pin, attempt_pin, index, entry):
+    """Classify a journal already in the approved directory, without changing it."""
+    row={"index":index,"attempt":"original" if attempt_pin==pin else "recovery",
+         "attempt_sha256":attempt_pin,"state":"INVALID_RECEIPT"}
+    try:
+        journal=adapter.read_private(receipt,8192)
+        events=[json.loads(line) for line in journal.split(b"\n")[:-1]] if journal.endswith(b"\n") else []
+    except (OSError,ValueError,TypeError,UnicodeError,RecursionError):
+        return row
+    if not all(isinstance(x,dict) and x.get("manifest_sha256")==attempt_pin
+               and type(x.get("index")) is int and x["index"]==index for x in events):
+        return row
+    if len(events)==2 and events[0].get("event")=="INTENT" and events[1].get("event")=="REMOVED":
+        if type(events[1].get("allocated_bytes")) is int and events[1]["allocated_bytes"]==entry["allocated_bytes"]:
+            row["state"]="REMOVED"
+    elif len(events)==1 and events[0].get("event")=="INTENT":
+        row["state"]="INTENT_ONLY"
+        row["receipt_sha256"]=hashlib.sha256(journal).hexdigest()
+    return row
+
+
+def prior_diagnosis(row, progress, pin):
+    """Reuse only display metadata bound to the exact current intent bytes."""
+    if row["state"]!="INTENT_ONLY" or not isinstance(progress,dict) or progress.get("manifest_sha256")!=pin:
+        return
+    previous=progress.get("interrupted_receipts")
+    if not isinstance(previous,list) or len(previous)>256:
+        return
+    matches=[v for v in previous if isinstance(v,dict) and
+             all(v.get(k)==row[k] for k in ("index","attempt_sha256","receipt_sha256","state"))]
+    if len(matches)!=1:
+        return
+    d=matches[0].get("diagnostic")
+    if (isinstance(d,dict) and set(d)=={"index","phase","code","errno"}
+            and type(d["index"]) is int and d["index"]==row["index"]
+            and all(isinstance(d[k],str) and re.fullmatch(r"[A-Za-z0-9_]{1,80}",d[k])
+                    for k in ("phase","code"))
+            and (d["errno"] is None or type(d["errno"]) is int and 0<=d["errno"]<=65535)):
+        row["diagnostic"]=dict(d)
+
+
+def stale_observations(progress,pin,entry_count):
+    """Keep the last observations during I/O waits, explicitly not fresh proof."""
+    if not isinstance(progress,dict) or progress.get("manifest_sha256")!=pin:
+        return []
+    previous=progress.get("interrupted_receipts")
+    if not isinstance(previous,list) or len(previous)>min(entry_count,256):
+        return []
+    rows={}
+    for old in previous:
+        if not isinstance(old,dict):
+            return []
+        i=old.get("index")
+        attempt=old.get("attempt_sha256")
+        state=old.get("state")
+        if (type(i) is not int or not 0<=i<entry_count or i in rows
+                or not isinstance(attempt,str) or not re.fullmatch(r"[a-f0-9]{64}",attempt)
+                or state not in ("INTENT_ONLY","INVALID_RECEIPT","INVALID_LOCATION")):
+            return []
+        row={"index":i,"attempt":"original" if attempt==pin else "recovery",
+             "attempt_sha256":attempt,"state":state}
+        if state=="INTENT_ONLY":
+            digest=old.get("receipt_sha256")
+            if not isinstance(digest,str) or not re.fullmatch(r"[a-f0-9]{64}",digest):
+                return []
+            row["receipt_sha256"]=digest
+            prior_diagnosis(row,progress,pin)
+        rows[i]=row
+    return [rows[i] for i in sorted(rows)]
+
 
 def execute(reports,mounted,health,progress=None,*,adapter):
     """Resume only exact approved entries; one durable receipt per file."""
@@ -29,38 +102,48 @@ def execute(reports,mounted,health,progress=None,*,adapter):
     strict=adapter.strict_mode(reports,raw,pin)
     if strict:
         why=adapter.io_reason()
-        if why:return "WAIT_RESOURCES",{"reason":why,"manifest_sha256":pin}
+        if why:
+            info={"reason":why,"manifest_sha256":pin}
+            prior=stale_observations(progress,pin,len(entries))
+            if prior:
+                info.update(interrupted_receipts=prior,interrupted_receipts_fresh=False)
+            return "WAIT_RESOURCES",info
     folder=adapter.approval_path(reports).parent
     if not adapter.bv.no_link_dir(folder):
         raise ValueError("AUDIT_DIR")
     recovery=adapter.recovery_authority(reports,pin,entries)
     if recovery and not strict:
         raise ValueError("RECOVERY_REQUIRES_STRICT_REFERENCE")
-    total=0;done=0;waiting=Counter();pending=[]
+    total=0;done=0;waiting=Counter();pending=[];interrupted={}
+    def report(state,info):
+        # Diagnostic observations never affect admission, removal or recovery.
+        if interrupted:
+            info["manifest_sha256"]=pin
+            info["interrupted_receipts"]=[interrupted[i] for i in sorted(interrupted)]
+            info["interrupted_receipts_fresh"]=True
+        return state,info
     for i,e in enumerate(entries):
         attempt_pin,receipt=adapter.effective_journal(reports,pin,i,recovery)
         # Only the approved journal directory is durably synced below. A
         # different parent is never an authorized receipt location.
         if receipt.parent != folder:
             waiting["INTERRUPTED_RECEIPT"]+=1
+            interrupted[i]={"index":i,"attempt":"original" if attempt_pin==pin else "recovery",
+                            "attempt_sha256":attempt_pin,"state":"INVALID_LOCATION"}
             continue
         if os.path.lexists(receipt):
-            try:
-                journal=adapter.read_private(receipt,8192)
-                events=[json.loads(line) for line in journal.split(b"\n")[:-1]] if journal.endswith(b"\n") else []
-            except (OSError,ValueError,TypeError,UnicodeError):
-                events=[]
-            if (len(events)==2 and all(isinstance(x,dict) for x in events)
-                    and events[0].get("event")=="INTENT" and events[1].get("event")=="REMOVED"
-                    and all(x.get("manifest_sha256")==attempt_pin and type(x.get("index")) is int and x["index"]==i for x in events)
-                    and type(events[1].get("allocated_bytes")) is int and events[1]["allocated_bytes"]==e["allocated_bytes"]):
-                done+=1;total+=events[1]["allocated_bytes"]
+            row=receipt_observation(adapter,receipt,pin,attempt_pin,i,e)
+            if row["state"]=="REMOVED":
+                done+=1;total+=e["allocated_bytes"]
             else:
                 waiting["INTERRUPTED_RECEIPT"]+=1
+                prior_diagnosis(row,progress,pin)
+                interrupted[i]=row
         else:
             pending.append((i,e,receipt))
     if not pending:
-        return ("WAIT_PROOF" if waiting else "DONE"),{"removed":done,"allocated_removed_bytes":total,"blocked":dict(waiting)}
+        return report("WAIT_PROOF" if waiting else "DONE",
+                      {"removed":done,"allocated_removed_bytes":total,"blocked":dict(waiting)})
     # Refuse stale/missing health, but do not make unrelated ready entries wait.
     health_rows=health()
     healthy=[(i,e,p) for i,e,p in pending if all(
@@ -69,7 +152,7 @@ def execute(reports,mounted,health,progress=None,*,adapter):
     if len(healthy)!=len(pending):
         waiting["HEALTH"]+=len(pending)-len(healthy)
     if not healthy:
-        return "WAIT_PROOF",{"removed":done,"allocated_removed_bytes":total,"blocked":dict(waiting)}
+        return report("WAIT_PROOF",{"removed":done,"allocated_removed_bytes":total,"blocked":dict(waiting)})
     # Only scan the candidates this tick can actually process.
     # Rotate past blocked candidates, without treating them as removed.
     cursor=(progress or {}).get("next_index",0)
@@ -89,9 +172,9 @@ def execute(reports,mounted,health,progress=None,*,adapter):
             if adapter.verify_entry(entry,mounted,min(started+55,strict_deadline-10))!=entry:
                 raise ValueError("FINGERPRINT_CHANGED")
         except (OSError,ValueError,subprocess.SubprocessError):
-            return "WAIT_PROOF",{"reason":"FRESH_CONTENT_RECHECK_FAILED","removed":done,
+            return report("WAIT_PROOF",{"reason":"FRESH_CONTENT_RECHECK_FAILED","removed":done,
                 "allocated_removed_bytes":total,"total":len(entries),"blocked":{"PROOF_OR_IO":1},
-                "next_index":(index+1)%len(entries),"manifest_sha256":pin}
+                "next_index":(index+1)%len(entries),"manifest_sha256":pin})
     reference_started=time.monotonic()
     try:
         scan_entries=[e for _,e,_ in window]
@@ -105,14 +188,14 @@ def execute(reports,mounted,health,progress=None,*,adapter):
             else:
                 used=adapter.references(scan_entries,started+30,byte_budget=byte_budget)
     except TimeoutError as error:
-        return "RETRY",{"removed":done,"allocated_removed_bytes":total,"total":len(entries),
+        return report("RETRY",{"removed":done,"allocated_removed_bytes":total,"total":len(entries),
                        "blocked":dict(waiting),"last_error":"TimeoutError",
                        "phase":"REFERENCE_SCAN","reference_error":str(error),
                        "reference_checked_candidates":len(window),"next_index":cursor,
-                       "manifest_sha256":pin}
+                       "manifest_sha256":pin})
     except (OSError,ValueError,sqlite3.Error):
         if not strict:raise
-        return "WAIT_PROOF",{"reason":"FRESH_REFERENCE_INCOMPLETE","removed":done,"allocated_removed_bytes":total,"manifest_sha256":pin,"next_index":cursor}
+        return report("WAIT_PROOF",{"reason":"FRESH_REFERENCE_INCOMPLETE","removed":done,"allocated_removed_bytes":total,"manifest_sha256":pin,"next_index":cursor})
     reference_seconds=round(time.monotonic()-reference_started,3)
     deadline=strict_deadline if strict else time.monotonic()+55
     initially_done=done
@@ -209,7 +292,15 @@ def execute(reports,mounted,health,progress=None,*,adapter):
                 code=str(error) if isinstance(error,(ValueError,OSError)) and str(error) in allowed else type(error).__name__
                 diagnostic={"index":i,"phase":phase,"code":code,
                             "errno":error.errno if isinstance(error,OSError) else None}
-    return ("DONE" if done==len(entries) else "CONTINUE" if done>initially_done or not waiting else "WAIT_PROOF"),{
+            # Observe any newly created receipt without reopening execution.
+            # An ambiguous remove or result-write failure stays blocked.
+            if receipt.parent==folder and os.path.lexists(receipt):
+                row=receipt_observation(adapter,receipt,pin,attempt_pin,i,e)
+                if row["state"]!="REMOVED":
+                    if row["state"]=="INTENT_ONLY" and strict and diagnostic is not None:
+                        row["diagnostic"]=dict(diagnostic)
+                    interrupted[i]=row
+    return report("DONE" if done==len(entries) else "CONTINUE" if done>initially_done or not waiting else "WAIT_PROOF",{
         "removed":done,"allocated_removed_bytes":total,"total":len(entries),"blocked":dict(waiting),
         "next_index":cursor,"manifest_sha256":pin,"reference_checked_candidates":len(window),
-        "reference_seconds":reference_seconds,**({"diagnostic":diagnostic} if diagnostic is not None else {})}
+        "reference_seconds":reference_seconds,**({"diagnostic":diagnostic} if diagnostic is not None else {})})

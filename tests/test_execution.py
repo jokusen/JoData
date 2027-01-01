@@ -159,6 +159,75 @@ class ExecutionTests(unittest.TestCase):
         old=self.receipt().read_bytes()
         self.assertEqual(self.run_execute()[1]['blocked'],{'INTERRUPTED_RECEIPT':1})
         self.assertTrue(self.src.exists());self.assertEqual(self.receipt().read_bytes(),old)
+    def test_interrupted_receipt_diagnosis_survives_later_ticks(self):
+        self.current.side_effect=[True,False]
+        state,info=self.run_execute()
+        self.assertEqual(state,'WAIT_PROOF')
+        first=info['interrupted_receipts'][0]
+        self.assertEqual(first['state'],'INTENT_ONLY')
+        self.assertEqual(first['attempt'],'original')
+        self.assertEqual(first['diagnostic']['code'],'FRESH_REFERENCE_CHANGED_AFTER_INTENT')
+        old=self.receipt().read_bytes()
+        for _ in range(3):
+            state,info=self.run_execute(info)
+            self.assertEqual(state,'WAIT_PROOF')
+            self.assertEqual(info['interrupted_receipts'],[first])
+        self.assertTrue(self.src.exists());self.assertEqual(self.receipt().read_bytes(),old)
+        self.assert_keepers()
+
+    def test_io_wait_preserves_but_does_not_refresh_receipt_observation(self):
+        self.current.side_effect=[True,False]
+        _,info=self.run_execute()
+        first=info['interrupted_receipts']
+        self.assertTrue(info['interrupted_receipts_fresh'])
+        self.adapter.io_reason=lambda:'IO_PRESSURE'
+        with patch.object(self.adapter,'read_private',wraps=self.adapter.read_private) as read:
+            state,waiting=self.run_execute(info)
+            self.assertEqual(state,'WAIT_RESOURCES')
+            self.assertEqual(waiting['interrupted_receipts'],first)
+            self.assertFalse(waiting['interrupted_receipts_fresh'])
+            self.assertEqual([x.args[0] for x in read.call_args_list],[self.prepared])
+        self.adapter.io_reason=lambda:None
+        state,info=self.run_execute(waiting)
+        self.assertEqual(state,'WAIT_PROOF')
+        self.assertEqual(info['interrupted_receipts'],first)
+        self.assertTrue(info['interrupted_receipts_fresh'])
+        self.assertTrue(self.src.exists())
+
+    def test_mismatched_progress_manifest_cannot_attribute_diagnostic(self):
+        self.current.side_effect=[True,False]
+        _,info=self.run_execute()
+        state,info=self.run_execute(info|{'manifest_sha256':'c'*64})
+        self.assertEqual(state,'WAIT_PROOF')
+        self.assertNotIn('diagnostic',info['interrupted_receipts'][0])
+        self.assertTrue(self.src.exists())
+
+    def test_interrupted_recovery_is_distinguished_without_replay(self):
+        event=dict(event='INTENT',manifest_sha256=self.pin,index=0)
+        self.receipt().write_text(json.dumps(event)+'\n')
+        new='b'*64
+        self.recovery={0:new}
+        self.receipt(new).write_text(json.dumps(event|{'manifest_sha256':new})+'\n')
+        old=self.receipt(new).read_bytes()
+        state,info=self.run_execute()
+        self.assertEqual((state,info['removed']),('WAIT_PROOF',0))
+        row=info['interrupted_receipts'][0]
+        self.assertEqual((row['index'],row['attempt'],row['state']),(0,'recovery','INTENT_ONLY'))
+        self.assertNotIn('diagnostic',row)
+        self.assertEqual(self.receipt(new).read_bytes(),old)
+        self.verify.assert_not_called();self.assertTrue(self.src.exists())
+
+    def test_changed_journal_drops_stale_diagnosis(self):
+        self.current.side_effect=[True,False]
+        _,info=self.run_execute()
+        self.receipt().write_bytes(b'{broken')
+        state,info=self.run_execute(info)
+        self.assertEqual(state,'WAIT_PROOF')
+        row=info['interrupted_receipts'][0]
+        self.assertEqual(row['state'],'INVALID_RECEIPT')
+        self.assertNotIn('diagnostic',row)
+        self.assertTrue(self.src.exists())
+
     def test_changed_source_during_final_reference_check(self):
         def changed(*args):
             if self.current.call_count==2:self.src.write_text('replacement')
