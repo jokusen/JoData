@@ -193,12 +193,112 @@ def closed_deferred(current):
     return "deferred-"+hashlib.sha256(raw).hexdigest(),paths
 
 
+INTERRUPTED_CLOSE = "cycle-interrupted-deferred.json"
+
+
+def interrupted_evidence(current):
+    """Classify a finished execution window without issuing new authority.
+
+    Only regular, exactly approved media batches with at least one durable
+    removal and exclusively bare INTENT holds may be deferred. Pending,
+    automatically retryable and malformed receipts are not terminal evidence.
+    The held paths remain protected; a hold is never counted as a removal.
+    """
+    import cycle7_manifest_gate as gate
+    from jodata_core.recovery_plan import receipt_chain
+    approval_path=batch.approval_path(current)
+    if not exists_strict(approval_path):
+        return None
+    private_dir(approval_path.parent)
+    env=batch.approval.read_envelope(approval_path,max_manifest_bytes=batch.MAX_MANIFEST)
+    if env is None:
+        raise ValueError("INTERRUPTED_APPROVAL_INVALID")
+    pin,raw=env
+    if batch.read_private(current/MANIFEST)!=raw:
+        raise ValueError("INTERRUPTED_MANIFEST_DRIFT")
+    entries=batch.exact_plan(raw,pin)["entries"]
+    if not all(batch.media_scope_hint(e) for e in entries):
+        return None
+    if not gate.regular_prepared_mode(current,raw,pin):
+        return None
+    attempts,latest,count=batch.recovery_history(current,pin,entries)
+    rows=[];removed=[];held=[]
+    for i,e in enumerate(entries):
+        attempt,receipt=batch.effective_journal(current,pin,i,attempts)
+        if (attempt!=attempts.get(i,pin) or receipt.parent!=approval_path.parent
+                or not exists_strict(receipt)):
+            return None
+        try:
+            journal=batch.read_private(receipt,8192)
+            events,state,_=receipt_chain(journal,attempt,i)
+        except (OSError,ValueError,TypeError,UnicodeError,RecursionError):
+            return None
+        if state=="REMOVED":
+            size=events[-1].get("allocated_bytes")
+            if type(size) is not int or size!=e["allocated_bytes"]:
+                return None
+            removed.append(e)
+        elif state=="INTENT_ONLY":
+            held.append(e)
+        else:
+            return None
+        rows.append({"index":i,"attempt_sha256":attempt,"receipt_sha256":hashlib.sha256(journal).hexdigest(),
+                     "state":state})
+    if not removed or not held:
+        return None
+    paths={p for e in entries for p in (e["source"],*e["copy_paths"].values())}
+    record={"schema":"jodata-interrupted-deferred-cycle-v1","manifest_sha256":pin,
+            "approval_sha256":hashlib.sha256(batch.read_private(approval_path,2*batch.MAX_MANIFEST+4464)).hexdigest(),
+            "frozen_sha256":hashlib.sha256(batch.read_private(batch.frozen_path(current))).hexdigest(),
+            "progress_sha256":hashlib.sha256(batch.read_private(current/PROGRESS,4*batch.MAX_MANIFEST)).hexdigest(),
+            "recovery_latest_sha256":latest,"recovery_grants":count,"receipts":rows,
+            "removed":len(removed),"allocated_removed_bytes":sum(e["allocated_bytes"] for e in removed),
+            "held_count":len(held),"held_bytes":sum(e["allocated_bytes"] for e in held),
+            "authorizes_deletion":False,"data_action":"NONE"}
+    return record,paths,removed
+
+
+def interrupted_record_bytes(record):
+    return (json.dumps(record,sort_keys=True)+"\n").encode()
+
+
+def closed_interrupted(current):
+    path=current/INTERRUPTED_CLOSE
+    if not exists_strict(path):
+        return None
+    raw=batch.read_private(path,batch.MAX_MANIFEST)
+    result=interrupted_evidence(current)
+    if result is None or raw!=interrupted_record_bytes(result[0]):
+        raise ValueError("INTERRUPTED_CYCLE_DRIFT")
+    record,paths,_=result
+    return "interrupted-"+hashlib.sha256(raw).hexdigest(),paths,record["removed"]
+
+
 def closed_review(current):
     empty=closed_empty(current)
     deferred=closed_deferred(current)
-    if empty is not None and deferred is not None:
+    interrupted=closed_interrupted(current)
+    if sum(x is not None for x in (empty,deferred,interrupted))>1:
         raise ValueError("CYCLE_CLOSURE_CONFLICT")
-    return empty or deferred
+    if interrupted is not None:
+        return interrupted
+    old=empty or deferred
+    return (*old,0) if old is not None else None
+
+
+def defer_interrupted(current,reports,protected,mounted):
+    result=interrupted_evidence(current)
+    if result is None:
+        return None
+    record,paths,removed=result
+    if not new_candidates(reports,protected|paths):
+        return None
+    # Match the existing complete-cycle rollover safety rule for entries
+    # actually removed. Held entries require no new action or authority.
+    confirm_previous(removed,mounted)
+    import cycle7_manifest_gate as gate
+    gate.exclusive(current/INTERRUPTED_CLOSE,interrupted_record_bytes(record))
+    return record
 
 
 def defer_unapproved(current):
@@ -250,7 +350,7 @@ def context(reports, *, create=False, mounted=None):
     for _ in range(MAX_CYCLES):
         empty=closed_review(current)
         if empty is not None:
-            pin,sources=empty
+            pin,sources,removed_count=empty
             if pin in seen:
                 raise ValueError("CYCLE_LOOP")
             seen.add(pin)
@@ -258,11 +358,13 @@ def context(reports, *, create=False, mounted=None):
             if exists_strict(root):
                 private_dir(root)
             if exists_strict(child):
-                protected.update(sources);number+=1
+                protected.update(sources);number+=1;count+=removed_count
                 current=private_dir(child);continue
             if not create or not new_candidates(reports,protected|sources):
+                if removed_count:
+                    return current,protected|sources,count+removed_count,number
                 return current,protected,count,number
-            protected.update(sources);number+=1
+            protected.update(sources);number+=1;count+=removed_count
             mkdir_private(root)
             return mkdir_private(child),protected,count,number
         result=completed(current)
@@ -340,6 +442,17 @@ def execute(reports,mounted,health,progress=None):
         if any(e["source"] in protected for e in entries):
             raise ValueError("PREVIOUS_CYCLE_PATH")
     state,info=batch.execute(current,mounted,health,progress)
+    if state=="WAIT_PROOF" and info.get("blocked",{}).get("INTERRUPTED_RECEIPT",0):
+        record=defer_interrupted(current,reports,protected,mounted)
+        if record is not None:
+            # Close only the execution phase. The old manifest and grant stay
+            # immutable and the held entries never enter the successor.
+            return "DONE",{**info,"reason":"INTERRUPTED_CYCLE_DEFERRED",
+                "removed":record["removed"],"allocated_removed_bytes":record["allocated_removed_bytes"],
+                "held_count":record["held_count"],"held_bytes":record["held_bytes"],
+                "completed_files_all_cycles":prior_count+record["removed"],
+                "prior_completed_files":prior_count,"cycle":number+1,
+                "authorizes_deletion":False,"data_action":"NONE"}
     if state=="DONE":
         finished=completed(current)
         if finished is not None:
@@ -369,6 +482,8 @@ def register(reports,manifest,pin):
 def register_recovery(reports,manifest,pin):
     """Called under the existing owner lock, only by a new explicit operator grant."""
     current,protected,_,_=context(reports)
+    if closed_review(current) is not None:
+        raise ValueError("CYCLE_ALREADY_COMPLETE")
     original=batch.approval.read_envelope(batch.approval_path(current),max_manifest_bytes=batch.MAX_MANIFEST)
     if original is None:
         raise ValueError("RECOVERY_ORIGINAL_APPROVAL")

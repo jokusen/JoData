@@ -265,6 +265,107 @@ class CycleTests(unittest.TestCase):
         self.assertFalse((self.reports/z.DEFERRED_CLOSE).exists())
         self.assertEqual(z.context(self.reports)[0],self.reports)
 
+    def interrupted_fixture(self,*,pending=False):
+        rows=[self.row("a-removed.mp4"),self.row("b-held.mp4")]
+        if pending:rows.append(self.row("c-pending.mp4"))
+        self.report(rows)
+        with patch.object(b,"verify_entry",side_effect=rows),patch.object(b,"references",return_value=set()):
+            state,info=b.prepare(self.reports,{},None)
+        self.assertEqual((state,info["ready_count"]),("DONE",len(rows)))
+        manifest=self.reports/z.MANIFEST;pin=info["manifest_sha256"]
+        z.register(self.reports,manifest,pin)
+        self.receipts(self.reports,pin,rows,1)
+        journal=b.journal_path(self.reports,pin,1)
+        intent=(json.dumps({"event":"INTENT","manifest_sha256":pin,"index":1})+"\n").encode()
+        journal.write_bytes(intent);journal.chmod(0o600)
+        return rows,pin,journal,intent
+
+    def close_interrupted_fixture(self,rows):
+        other=self.row("new.mp4",256*1024**2)
+        self.report([*rows,other])
+        # Synthetic proof of the existing removed entries only.
+        with patch.object(z,"confirm_previous",return_value=2) as confirm,patch.object(
+                b,"execute",return_value=("WAIT_PROOF",{"removed":1,"blocked":{"INTERRUPTED_RECEIPT":1}})):
+            state,info=z.execute(self.reports,None,lambda:{})
+        self.assertEqual((state,info["reason"]),("DONE","INTERRUPTED_CYCLE_DEFERRED"))
+        self.assertEqual((info["removed"],info["held_count"],info["completed_files_all_cycles"]),(1,1,1))
+        self.assertEqual(info["held_bytes"],rows[1]["allocated_bytes"])
+        confirm.assert_called_once_with([rows[0]],None)
+        return other
+
+    def test_interrupted_cycle_keeps_exact_grant_and_receipts_and_advances(self):
+        rows,pin,journal,intent=self.interrupted_fixture()
+        files=(self.reports/z.MANIFEST,b.approval_path(self.reports),journal,
+               b.journal_path(self.reports,pin,0),b.frozen_path(self.reports),self.reports/z.PROGRESS)
+        originals={p:p.read_bytes() for p in files}
+        other=self.close_interrupted_fixture(rows)
+        current,protected,count,n=z.context(self.reports)
+        self.assertEqual((current,count,n),(self.reports,1,0))
+        self.assertEqual(protected,{p for e in rows for p in (e["source"],*e["copy_paths"].values())})
+        with self.assertRaisesRegex(ValueError,"CYCLE_ALREADY_COMPLETE"):
+            z.register_recovery(self.reports,journal,pin)
+        self.assertEqual(z.execute(self.reports,None,lambda:{})[0],"WAIT_APPROVAL")
+        with patch.object(b,"verify_entry",return_value=other) as verify,patch.object(b,"references",return_value=set()):
+            state,info=z.prepare(self.reports,{},None)
+        self.assertEqual((state,info["ready_count"],info["prior_completed_files"],info["cycle"]),("DONE",1,1,2))
+        child,protected,count,n=z.context(self.reports)
+        self.assertEqual((count,n),(1,1))
+        self.assertTrue(child.name.startswith("interrupted-"))
+        self.assertFalse(b.approval_path(child).exists())
+        self.assertEqual(verify.call_args.args[0],b.candidate(other))
+        self.assertEqual(z.execute(self.reports,None,lambda:{})[0],"WAIT_APPROVAL")
+        self.assertTrue(all(p.read_bytes()==raw for p,raw in originals.items()))
+        with self.assertRaises(ValueError):z.register(self.reports,self.reports/z.MANIFEST,pin)
+
+    def test_interrupted_cycle_does_not_close_pending_or_safe_abort(self):
+        rows,pin,journal,intent=self.interrupted_fixture(pending=True)
+        self.report([self.row("new.mp4")])
+        self.assertIsNone(z.defer_interrupted(self.reports,self.reports,set(),None))
+        self.receipts(self.reports,pin,rows)
+        journal.write_bytes(intent)
+        abort=(json.dumps({"event":"SAFE_ABORT","manifest_sha256":pin,"index":1,
+            "reason":"REFERENCE_CHANGED_BEFORE_UNLINK","prior_sha256":hashlib.sha256(intent).hexdigest()})+"\n").encode()
+        journal.write_bytes(intent+abort)
+        self.assertIsNone(z.defer_interrupted(self.reports,self.reports,set(),None))
+        self.assertFalse((self.reports/z.INTERRUPTED_CLOSE).exists())
+
+    def test_interrupted_cycle_invalid_or_wrong_receipt_binding_does_not_close(self):
+        rows,pin,journal,intent=self.interrupted_fixture()
+        self.report([self.row("new.mp4")])
+        for raw in (intent[:-1],intent.replace(b'"index": 1',b'"index": 0'),intent+intent,b"broken"):
+            with self.subTest(raw=raw):
+                journal.write_bytes(raw)
+                self.assertIsNone(z.defer_interrupted(self.reports,self.reports,set(),None))
+        self.assertFalse((self.reports/z.INTERRUPTED_CLOSE).exists())
+
+    def test_interrupted_cycle_waits_for_new_candidate_and_confirmed_removals(self):
+        rows,pin,journal,intent=self.interrupted_fixture()
+        self.report(rows)
+        with patch.object(z,"confirm_previous") as confirm:
+            self.assertIsNone(z.defer_interrupted(self.reports,self.reports,set(),None))
+            confirm.assert_not_called()
+        self.report([self.row("new.mp4")])
+        with patch.object(z,"confirm_previous",side_effect=ValueError("PREVIOUS_KEEPER_CHANGED")):
+            with self.assertRaisesRegex(ValueError,"PREVIOUS_KEEPER_CHANGED"):
+                z.defer_interrupted(self.reports,self.reports,set(),None)
+        self.assertFalse((self.reports/z.INTERRUPTED_CLOSE).exists())
+
+    def test_interrupted_cycle_historical_record_drift_fails_closed(self):
+        rows,pin,journal,intent=self.interrupted_fixture()
+        self.close_interrupted_fixture(rows)
+        child,protected,count,n=z.context(self.reports,create=True,mounted=None)
+        journal.write_bytes(intent.replace(b'"event": "INTENT"',b'"event":"INTENT"'))
+        with self.assertRaisesRegex(ValueError,"INTERRUPTED_CYCLE_DRIFT"):
+            z.context(self.reports)
+
+    def test_interrupted_cycle_all_held_is_not_a_completed_removal(self):
+        rows,pin,journal,intent=self.interrupted_fixture()
+        other=b.journal_path(self.reports,pin,0)
+        other.write_bytes(intent.replace(b'"index": 1',b'"index": 0'))
+        self.report([self.row("new.mp4")])
+        self.assertIsNone(z.defer_interrupted(self.reports,self.reports,set(),None))
+        self.assertFalse((self.reports/z.INTERRUPTED_CLOSE).exists())
+
     def test_register_rejects_non_active_manifest(self):
         p,pin=self.manifest(self.reports,[self.row()])
         other=self.reports/"other.json"
