@@ -493,7 +493,7 @@ REVIEW_KEEPER_ROLES = ("WD1003", "Toshiba_SATA", "NVMe_OS", "SanDisk_RO",
                        "WD30_RO", "SEAGATE_RETTUNG")
 REVIEW_BATCH_BYTES = 4 * GIB
 REVIEW_BATCH_FILES = 64
-DUPLICATE_PLAN_VERSION = 7
+DUPLICATE_PLAN_VERSION = 8
 
 
 def duplicate_review_batches(groups, live):
@@ -564,6 +564,111 @@ from jodata_core.duplicate_pages import duplicate_group_page
 from jodata_core.duplicate_pages import duplicate_next_page
 
 
+def large_nvme_review_batches(db, roots, live, reports, *, max_rows=20000):
+    """Bounded SSD-first planning from existing current hashes, not new reads.
+
+    Separate from the rolling global page, so small later pages cannot
+    replace the largest eligible candidates. Full content, reference and
+    approval checks remain in the existing preparation/execution path.
+    """
+    from collections import defaultdict
+    batch=genehmigte_dublettencharge
+    if NVME not in live or not roots:
+        return []
+    keepers=set(batch.KEEPERS)&set(live)-{NVME}
+    if len({live[r][2] for r in keepers}-{live[NVME][2]})<2:
+        return []
+    # Exclude already protected or currently frozen sources from the priority
+    # list. This is advisory only; freeze and execution enforce their own gates.
+    current,protected,_,_=dubletten_zyklen.context(reports)
+    excluded=set(protected)
+    manifest=current/dubletten_zyklen.MANIFEST
+    if os.path.lexists(manifest):
+        raw=batch.read_private(manifest)
+        active=batch.exact_plan(raw,hashlib.sha256(raw).hexdigest())["entries"]
+    elif os.path.lexists(batch.frozen_path(current)):
+        active=json.loads(batch.read_private(batch.frozen_path(current)))["entries"]
+    else:
+        active=[]
+    for row in active:
+        row=batch.candidate(row)
+        excluded.add(row["source"])
+        excluded.update(row["copy_paths"].values())
+    deadline=time.monotonic()+10
+    groups=defaultdict(list)
+    allowed=[root for root,role in roots.items() if role in keepers|{NVME}]
+    if not allowed:return []
+    placeholders=",".join("?" for _ in allowed)
+    db.set_progress_handler(lambda:int(time.monotonic()>=deadline),10000)
+    try:
+        # Indexed size range, bounded rows, exact current generation and hash.
+        rows=db.execute(f"""SELECT h.path,h.root,h.device,h.inode,h.size,h.mtime_ns,h.ctime_ns,
+                     h.allocated_bytes,h.link_count,h.full_sha256
+            FROM files f INDEXED BY dauer_size
+            JOIN space_hash_evidence h ON h.path=f.path AND h.root=f.root
+                AND h.size=f.size AND h.mtime_ns=f.mtime_ns
+            JOIN scopes s ON s.root=f.root AND s.generation=f.generation AND s.device=h.device
+            WHERE f.size BETWEEN ? AND ? AND f.root IN ({placeholders})
+              AND h.full_sha256 IS NOT NULL AND h.full_checked_utc>=datetime('now','-30 days')
+            ORDER BY f.size DESC,f.path LIMIT ?""",(64*1024**2,batch.MAX_FILE,*allowed,max_rows+1)).fetchall()
+    finally:
+        db.set_progress_handler(None,0)
+    # If the row budget is reached, omit the incomplete last size bucket.
+    # This is a positive-only shortlist, never a claim of catalog coverage.
+    if len(rows)>max_rows:
+        rows=[row for row in rows[:max_rows] if row[4]>rows[-1][4]]
+    for row in rows:
+        groups[(row[9],row[4])].append(row)
+    def current_row(row):
+        path,root,device,inode,size,mtime,ctime,allocated,links,_=row
+        role=roots[root]
+        if live[role][2]!=device:return False
+        try:
+            fd,st=enrich.open_checked(root,path,device,size,mtime)
+            os.close(fd)
+            return (st.st_ino,st.st_ctime_ns,st.st_blocks*512,st.st_nlink)==(inode,ctime,allocated,links)
+        except (OSError,ValueError):
+            return False
+    planned=[];seen=set()
+    for (digest,size),rows in groups.items():
+        if time.monotonic()>=deadline:
+            raise TimeoutError("SSD_PRIORITY_METADATA_BUDGET")
+        sources=[row for row in rows if roots[row[1]]==NVME and row[8]==1
+                 and row[0] not in excluded and row[0] not in seen
+                 and 0<row[7]<=batch.MAX_FILE
+                 and batch.source_root(NVME,Path(row[0])) is not None]
+        if not sources:continue
+        copies={};devices={live[NVME][2]}
+        for row in sorted(rows,key=lambda x:(roots[x[1]] not in ("WD1003","Toshiba_SATA"),roots[x[1]],x[0])):
+            role=roots[row[1]]
+            if role in keepers and role not in copies and row[2] not in devices and current_row(row):
+                copies[role]=row[0];devices.add(row[2])
+                if len(copies)==2:break
+        if len(copies)!=2:continue
+        for row in sources:
+            if row[0] in seen or not current_row(row):continue
+            try:
+                entry=batch.candidate({"source_role":NVME,"source":row[0],"bytes":size,
+                    "allocated_bytes":row[7],"sha256":digest,"copy_paths":copies})
+            except (ValueError,TypeError,KeyError):
+                continue
+            seen.add(row[0])
+            planned.append({**entry,"fresh_full_hash_required":True,
+                "dependency_check_required":True,"delete_approved":False})
+            if len(planned)>=batch.MAX_COUNT:break
+        if len(planned)>=batch.MAX_COUNT:break
+    planned.sort(key=lambda e:(-e["allocated_bytes"],e["source"]))
+    batches=[]
+    for row in planned:
+        if (not batches or len(batches[-1]["entries"])>=REVIEW_BATCH_FILES
+                or batches[-1]["allocated_bytes"]+row["allocated_bytes"]>REVIEW_BATCH_BYTES):
+            batches.append({"source_role":NVME,"entries":[],"allocated_bytes":0,
+                            "approval":False,"data_action":"NONE"})
+        batches[-1]["entries"].append(row)
+        batches[-1]["allocated_bytes"]+=row["allocated_bytes"]
+    return batches
+
+
 def duplicate_plan(db, progress=None):
     """Rank byte-identical candidates while preserving backups and versions."""
     space_optimizer.setup(db)
@@ -602,6 +707,12 @@ def duplicate_plan(db, progress=None):
         JOIN scopes s ON s.root=f.root AND s.generation=f.generation AND s.device=h.device
         WHERE h.root IN ({placeholders}) AND h.full_sha256 IS NOT NULL
           AND h.full_checked_utc>=datetime('now','-30 days')"""
+    try:
+        priority_batches=large_nvme_review_batches(db,roots,live,autopilot.REPORTS)
+    except (OSError,ValueError,sqlite3.Error):
+        # Keep the previous advisory plan; never claim an incomplete priority
+        # scan is empty or discard larger candidates on a failed attempt.
+        return "WAIT_PROOF",{**progress,"reason":"SSD_PRIORITY_METADATA_INCOMPLETE"}
     phase, cursor, rows = duplicate_group_page(db,current,roots,progress)
     # A priority page is not part of the complete keyset sweep. Preserve the
     # first sweep signature and a sticky change flag while continuing its
@@ -682,6 +793,9 @@ def duplicate_plan(db, progress=None):
             "scope": "ALL_IDENTIFIED_MEDIA_REVIEW",
             "page_phase":phase,"groups_reviewed_this_page":processed,**page,
             "retention_review": retention,
+            "priority_review_batches":priority_batches,
+            "priority_review_count":sum(len(b["entries"]) for b in priority_batches),
+            "priority_review_bytes":sum(b["allocated_bytes"] for b in priority_batches),
             "review_batches": batches, "review_candidate_count": review_count,
             "review_candidate_bytes": review_bytes,
             "reserve_required_for_review": False,
@@ -695,6 +809,8 @@ def duplicate_plan(db, progress=None):
                     "candidate_bytes_upper_bound": totals, "approved_reclaim_bytes": 0,
                     "two_keeper_candidate_bytes": two_keeper_totals, "priority_source_role": focus,
                     "retention_review": retention["summary"],
+                    "priority_review_count":data["priority_review_count"],
+                    "priority_review_bytes":data["priority_review_bytes"],
                     "review_batch_count": len(batches), "review_candidate_count": review_count,
                     "review_candidate_bytes": review_bytes,
                     "report": "dubletten_dauerbetrieb.json","input_signature":signature,

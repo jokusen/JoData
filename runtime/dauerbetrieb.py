@@ -209,6 +209,11 @@ def advance_backup_dependency(db, job, state, progress, now):
                 db.execute("""UPDATE jobs SET due=min(due,?) WHERE name=?
                     AND group_name='backups' AND state='DONE'""",
                     (now,"projekt-cloud/JoData-Kontrollzustand"))
+    if (name.startswith("projekt-cloud/") and progress.get("external_verified") is True
+            and progress.get("restore_verified") is True and isinstance(progress.get("generation"),str)
+            and progress["generation"]!=json.loads(job["progress"]).get("generation")):
+        db.execute("""UPDATE jobs SET due=min(due,?) WHERE name='projekt-transportcache'
+            AND group_name='backups' AND state='DONE'""",(now,))
     if target:
         db.execute("""UPDATE jobs SET due=min(due,?) WHERE name=?
             AND group_name='backups' AND state IN ('DONE','WAIT_PROOF')""",(now,target))
@@ -288,6 +293,13 @@ def due_cache_under_pressure(db, now):
         AND state IN ('READY','CONTINUE','DONE')""", (now,)).fetchone()
     if row is None:
         return None
+    if row["state"]=="DONE":
+        try:idle=cache_idle_signature(json.loads(row["progress"]))
+        except (ValueError,TypeError):idle=None
+        if idle is not None:
+            # A known idle cache scan must not displace useful ordinary work.
+            # It remains due through the ordinary aging rule.
+            return None
     if row["last_started"] is not None:
         ordinary = db.execute("""SELECT name FROM jobs WHERE priority!=0
             AND name NOT IN ('projekt-transportcache',?) AND last_started>?
@@ -418,6 +430,41 @@ def capacity_wait_backoff(job, state, progress, delay):
     progress["capacity_wait_streak"] = count
     return (300, 900, 1800, 3600)[count-1], progress
 
+def cache_idle_signature(progress):
+    """Recognize only a completed inventory or single failed proof with no gain."""
+    if not isinstance(progress,dict) or type(progress.get("reclaimed_bytes")) is not int or progress["reclaimed_bytes"]!=0:
+        return None
+    reason=progress.get("reason");matching=progress.get("matching_layout")
+    skipped=progress.get("without_layout");cursor=progress.get("cursor")
+    if type(matching) is not int or type(skipped) is not int or skipped<0 or type(cursor) is not str:
+        return None
+    empty=(reason in {"NO_TRANSPORT_PACKS","NO_MATCHING_TRANSPORT_LAYOUT"}
+           and matching==0 and progress.get("proof_attempted") is False and cursor=="")
+    single=(reason=="PROTECTED_OR_NOT_READY" and matching==1
+            and progress.get("proof_attempted") is True and bool(cursor))
+    if not (empty or single):
+        return None
+    return (reason,matching,skipped,cursor)
+
+
+def idle_cache_backoff(job,state,progress,delay):
+    """Reduce repeated no-gain polls; never defer untried matching packs."""
+    if job["name"]!="projekt-transportcache" or job["group_name"]!="backups":
+        return delay,progress
+    progress=dict(progress);progress.pop("cache_idle_streak",None)
+    signature=cache_idle_signature(progress) if state=="DONE" else None
+    if signature is None:
+        return delay,progress
+    prior=json.loads(job["progress"])
+    count=1
+    if job["state"]=="DONE" and cache_idle_signature(prior)==signature:
+        previous=prior.get("cache_idle_streak",0)
+        if type(previous) is int and 0<=previous<=3:
+            count=min(3,previous+1)
+    progress["cache_idle_streak"]=count
+    return max(delay,(300,900,1800)[count-1]),progress
+
+
 def finish(db, job, state, progress, now):
     if state not in STATES:
         raise ValueError("invalid job outcome")
@@ -428,6 +475,7 @@ def finish(db, job, state, progress, now):
         "RETRY": min(3600, 30 * 2 ** min(failures, 7)),
     }[state]
     delay, progress = capacity_wait_backoff(job, state, progress, delay)
+    delay, progress = idle_cache_backoff(job, state, progress, delay)
     if state=="WAIT_APPROVAL" and job["name"] in {"migration-ausfuehrung","bereinigung-ausfuehrung"}:
         delay = 3600
     if job["name"]=="datenzentrale" and state=="RETRY":

@@ -208,7 +208,9 @@ class PackCacheTests(unittest.TestCase):
             own_client_ready=lambda:True,media_ready=lambda **kw:None)
         invalid=self.pack.parent/("0"*32+".tar.gz")
         invalid.write_bytes(b"fixture");os.chmod(invalid,0o600)
-        state,after=cache.tick(fake,{},self.lock,probe=self.probe)
+        with patch.object(cache,"reclaim_one",return_value=0) as attempt:
+            state,after=cache.tick(fake,{},self.lock,probe=self.probe)
+            self.assertEqual(attempt.call_args.kwargs["pack"],self.pack)
         self.assertEqual(state,"DONE");self.assertTrue(invalid.exists());self.protected()
         state,after=cache.tick(fake,after,self.lock,probe=self.probe)
         self.assertEqual(state,"CONTINUE");self.assertFalse(self.pack.exists());self.assertTrue(invalid.exists())

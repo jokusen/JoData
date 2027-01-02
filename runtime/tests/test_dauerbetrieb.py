@@ -125,6 +125,40 @@ class DurableQueueTests(unittest.TestCase):
             self.db.execute("UPDATE jobs SET state=? WHERE name='projekt-transportcache'",(state,))
             self.assertIsNone(scheduler.due_cache_under_pressure(self.db,self.clock))
 
+    def test_idle_cache_backoff_releases_priority_and_resets_on_new_work(self):
+        self.pressure()
+        name="projekt-transportcache"
+        result={"reason":"PROTECTED_OR_NOT_READY","reclaimed_bytes":0,"matching_layout":1,
+                "without_layout":17,"proof_attempted":True,"cursor":"fixture/pack"}
+        for delay,streak in ((300,1),(900,2),(1800,3),(1800,3)):
+            scheduler.finish(self.db,self.job(name),"DONE",result,self.clock)
+            row=self.job(name)
+            self.assertEqual(row["due"],self.clock+delay)
+            self.assertEqual(json.loads(row["progress"])["cache_idle_streak"],streak)
+            self.clock+=delay
+            self.assertIsNone(scheduler.due_cache_under_pressure(self.db,self.clock))
+        scheduler.finish(self.db,self.job(name),"DONE",dict(result,matching_layout=2),self.clock)
+        row=self.job(name)
+        self.assertEqual(row["due"],self.clock+60)
+        self.assertNotIn("cache_idle_streak",json.loads(row["progress"]))
+        scheduler.finish(self.db,row,"CONTINUE",dict(result,reclaimed_bytes=512),self.clock)
+        self.assertEqual(self.job(name)["due"],self.clock+1)
+
+    def test_new_verified_cloud_generation_wakes_idle_cache(self):
+        self.pressure()
+        name="projekt-transportcache"
+        cloud="projekt-cloud/Synthetic"
+        scheduler.register(self.db,{cloud:("backups",3,86400,0)},self.clock)
+        self.db.execute("UPDATE jobs SET state='DONE',due=? WHERE name=?",(self.clock+1800,name))
+        evidence={"generation":"new","restore_verified":True,"external_verified":True}
+        scheduler.finish(self.db,self.job(cloud),"DONE",dict(evidence,external_verified=False),self.clock)
+        self.assertEqual(self.job(name)["due"],self.clock+1800)
+        scheduler.finish(self.db,self.job(cloud),"DONE",dict(evidence,generation="next"),self.clock)
+        self.assertEqual(self.job(name)["due"],self.clock)
+        self.db.execute("UPDATE jobs SET state='WAIT_APPROVAL',due=? WHERE name=?",(self.clock+1800,name))
+        scheduler.finish(self.db,self.job(cloud),"DONE",dict(evidence,generation="third"),self.clock)
+        self.assertEqual(self.job(name)["due"],self.clock+1800)
+
     def test_media_and_approval_wait_without_blocking_safe_work(self):
         captured = []
         outcomes = {"volume": "WAIT_MEDIA", "approved": "WAIT_APPROVAL", "safe": "DONE"}

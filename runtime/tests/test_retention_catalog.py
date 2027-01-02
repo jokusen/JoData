@@ -108,12 +108,13 @@ class RetentionCatalogTests(unittest.TestCase):
             data = b"synthetic content"
             digest = hashlib.sha256(data).hexdigest()
             reports = directory / "reports"
-            reports.mkdir()
+            reports.mkdir(mode=0o700)
             live = {}
             rows = {}
             db = autopilot.database(directory / "catalog.sqlite3")
             try:
                 tasks.space_optimizer.setup(db)
+                db.execute("CREATE INDEX dauer_size ON files(size)")
                 for role, device in (("NVMe_OS",1),("WD1003",2),("Toshiba_SATA",3)):
                     root = directory / role
                     root.mkdir()
@@ -146,7 +147,8 @@ class RetentionCatalogTests(unittest.TestCase):
                     state, progress = tasks.duplicate_plan(db, {})
                     self.assertEqual(state, "DONE")
                     result = json.loads((reports/"dubletten_dauerbetrieb.json").read_text())
-                    self.assertEqual(result["planning_version"], 7)
+                    self.assertEqual(result["planning_version"], 8)
+                    self.assertEqual(result["priority_review_batches"], [])
                     self.assertEqual(result["review_candidate_count"], 1)
                     self.assertEqual(result["review_batches"],
                                      tasks.duplicate_review_batches(result["groups"], live))
