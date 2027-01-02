@@ -97,6 +97,62 @@ class DurableQueueTests(unittest.TestCase):
         self.assertEqual(self.job("dubletten-ausfuehrung")["priority"],3)
         self.assertEqual(self.job("dubletten-ausfuehrung")["due"],self.clock+300)
 
+    def cleanup_fixture(self):
+        grant,journal,strict,history=self.recovery_fixture()
+        history.return_value=({},None,0)
+        batch=scheduler.genehmigte_dublettencharge
+        env=self.enterContext(patch.object(batch.approval,"read_envelope",return_value=("a"*64,b"synthetic manifest")))
+        self.enterContext(patch.object(batch,"effective_journal",return_value=("a"*64,journal)))
+        return env,journal,strict
+
+    def test_approved_cleanup_beats_migration_and_cache_but_not_safety(self):
+        self.cleanup_fixture();self.pressure()
+        self.assertEqual(self.tick(lambda n,p:("DONE",p))[0],"volume")
+        with patch.object(scheduler,"migration_window_candidate") as migration:
+            self.assertEqual(scheduler.tick(self.db,lambda n,p:("CONTINUE",p),now=lambda:self.clock,
+                migration_window=True,recovery_reports=self.report_dir)[0],"dubletten-ausfuehrung")
+            migration.assert_not_called()
+
+    def test_quiet_wait_then_early_retry_requires_same_approval_and_open_window(self):
+        env,journal,strict=self.cleanup_fixture()
+        name="dubletten-ausfuehrung"
+        self.tick(lambda n,p:("DONE",p))
+        result={"reason":"IO_PRESSURE","manifest_sha256":"a"*64}
+        scheduler.finish(self.db,self.job(name),"WAIT_RESOURCES",result,self.clock)
+        due=self.job(name)["due"]
+        before=dict(self.job("safe"))
+        self.clock+=5
+        self.assertIsNone(scheduler.claim(self.db,self.clock,migration_window=False,recovery_reports=self.report_dir))
+        self.assertEqual(dict(self.job("safe")),before)
+        self.assertEqual(self.job(name)["due"],due)
+        self.clock+=15
+        self.assertIsNone(scheduler.approved_cleanup_window(self.db,self.clock,self.report_dir,resource_window=False)[0])
+        self.assertEqual(scheduler.approved_cleanup_window(self.db,self.clock,self.report_dir,resource_window=True)[0]["name"],name)
+        strict.return_value=False
+        self.assertEqual(scheduler.approved_cleanup_window(self.db,self.clock,self.report_dir,resource_window=True),(None,False))
+        strict.return_value=True;env.return_value=("b"*64,b"synthetic manifest")
+        self.assertEqual(scheduler.approved_cleanup_window(self.db,self.clock,self.report_dir,resource_window=True),(None,False))
+        env.return_value=("a"*64,b"synthetic manifest")
+        self.clock+=40
+        self.assertEqual(scheduler.approved_cleanup_window(self.db,self.clock,self.report_dir,resource_window=False),(None,False))
+
+    def test_missing_approval_and_existing_intent_never_preferred(self):
+        env,journal,strict=self.cleanup_fixture()
+        env.return_value=None
+        self.assertEqual(scheduler.approved_cleanup_window(self.db,self.clock,self.report_dir,resource_window=True),(None,False))
+        env.return_value=("a"*64,b"synthetic manifest");journal.touch()
+        self.assertEqual(scheduler.approved_cleanup_window(self.db,self.clock,self.report_dir,resource_window=True),(None,False))
+
+    def test_cleanup_fairness_one_ordinary_slot_then_resume(self):
+        self.cleanup_fixture()
+        self.tick(lambda n,p:("DONE",p))
+        name="dubletten-ausfuehrung"
+        self.db.execute("UPDATE jobs SET attempts=4,last_started=? WHERE name=?",(self.clock-1,name))
+        self.assertEqual(scheduler.tick(self.db,lambda n,p:("DONE",p),now=lambda:self.clock,
+             migration_window=True,recovery_reports=self.report_dir)[0],"approved")
+        self.assertEqual(scheduler.tick(self.db,lambda n,p:("CONTINUE",p),now=lambda:self.clock,
+             migration_window=True,recovery_reports=self.report_dir)[0],name)
+
     def test_due_cache_never_preempts_priority_zero(self):
         self.pressure()
         self.assertEqual(self.tick(lambda n,p: ("DONE",p))[0],"volume")
