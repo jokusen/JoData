@@ -416,6 +416,8 @@ def execute(reports,mounted,health,progress=None):
            "verify_entry","execution_reference_byte_budget","references","baseline","source_root")
     adapter=SimpleNamespace(**{name:globals()[name] for name in names},
         strict_mode=strict_execution_mode,io_reason=review.io_reason,
+        safe_retry_allowed=lambda r,raw,pin,e:e["source_role"]=="NVMe_OS" and
+            media_scope_hint(e) and cycle7.prepared_mode(r,raw,pin),
         fresh_reference=gate.fresh,current_reference=gate.current,
         prepared_manifest_path=lambda r:r/"Dubletten_Gesamtcharge_Manifest.json",
         healthy_state="AKTUELLE_INDIKATOREN_UNAUFFAELLIG",

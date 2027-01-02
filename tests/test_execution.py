@@ -110,6 +110,100 @@ class ExecutionTests(unittest.TestCase):
     def assert_keepers(self):
         for r in ('keeper_a','keeper_b'):
             self.assertEqual(self.paths[r].read_bytes(),b'only synthetic test data')
+    def safe_abort(self):
+        self.adapter.safe_retry_allowed=lambda *a:True
+        self.current.side_effect=[True,False]
+        state,info=self.run_execute()
+        self.assertEqual(state,"WAIT_PROOF")
+        self.assertEqual(info["diagnostic"]["code"],"FRESH_REFERENCE_CHANGED_AFTER_INTENT")
+        self.assertEqual(self.events(),["INTENT","SAFE_ABORT"])
+        self.assertTrue(self.src.exists());self.assert_keepers()
+        self.current.side_effect=None
+        return info,self.receipt().read_bytes()
+
+    def test_safe_abort_retries_only_after_all_fresh_checks(self):
+        info,old=self.safe_abort()
+        self.verify.reset_mock();self.current.reset_mock()
+        self.assertEqual(self.run_execute(info)[0],"DONE")
+        self.verify.assert_called_once()
+        self.assertEqual(self.current.call_count,2)
+        self.assertEqual(self.events(),["INTENT","SAFE_ABORT","INTENT","REMOVED"])
+        self.assertTrue(self.receipt().read_bytes().startswith(old))
+        self.assertFalse(self.src.exists());self.assert_keepers()
+        self.verify.reset_mock()
+        self.assertEqual(self.run_execute()[0],"DONE");self.verify.assert_not_called()
+
+    def test_safe_abort_does_not_ignore_reference_or_keeper_changes(self):
+        info,old=self.safe_abort()
+        self.referenced={str(self.src)}
+        self.assertEqual(self.run_execute(info)[1]["blocked"],{"REFERENCE":1})
+        self.referenced=set();self.paths["keeper_a"].write_text("different")
+        self.assertEqual(self.run_execute(info)[1]["reason"],"FRESH_CONTENT_RECHECK_FAILED")
+        self.assertTrue(self.src.exists());self.assertEqual(self.receipt().read_bytes(),old)
+
+    def test_bare_old_intent_with_diagnostic_stays_blocked(self):
+        self.current.side_effect=[True,False]
+        _,info=self.run_execute()
+        old=self.receipt().read_bytes()
+        self.adapter.safe_retry_allowed=lambda *a:True
+        self.verify.reset_mock()
+        self.assertEqual(self.run_execute(info)[1]["blocked"],{"INTERRUPTED_RECEIPT":1})
+        self.verify.assert_not_called()
+        self.assertEqual(self.receipt().read_bytes(),old);self.assertTrue(self.src.exists())
+
+    def test_safe_abort_retry_limit_and_manual_recovery(self):
+        self.safe_abort()
+        for _ in range(3):
+            self.current.side_effect=[True,False]
+            self.assertEqual(self.run_execute()[0],"WAIT_PROOF")
+        old=self.receipt().read_bytes()
+        self.assertEqual(self.events(),["INTENT","SAFE_ABORT"]*3+["INTENT"])
+        self.assertEqual(self.run_execute()[1]["blocked"],{"INTERRUPTED_RECEIPT":1})
+        manifest=json.dumps(dict(schema="jodata-duplicate-recovery-v1",original_manifest_sha256=self.pin,
+            entries=[dict(index=0,intent_sha256=hashlib.sha256(old).hexdigest())])).encode()
+        new=hashlib.sha256(manifest).hexdigest()
+        self.recovery=recovery_plan(manifest,new,self.pin,self.entries,
+                        lambda *a:(old,[json.loads(line) for line in old.splitlines()]))
+        self.current.side_effect=None
+        self.assertEqual(self.run_execute()[0],"DONE")
+        self.assertEqual(self.receipt().read_bytes(),old)
+        self.assertEqual(self.events(new),["INTENT","REMOVED"])
+
+    def test_safe_abort_no_retry_on_malformed_marker_or_wrong_binding(self):
+        _,old=self.safe_abort()
+        for raw in (old[:-1],old.replace(b"REFERENCE_CHANGED_BEFORE_UNLINK",b"UNKNOWN"),
+                    old.replace(b'"index": 0',b'"index": false'),old+old):
+            with self.subTest(raw=raw):
+                self.receipt().write_bytes(raw)
+                self.assertEqual(self.run_execute()[1]["blocked"],{"INTERRUPTED_RECEIPT":1})
+                self.assertEqual(self.receipt().read_bytes(),raw);self.assertTrue(self.src.exists())
+
+    def test_safe_abort_hardlinked_journal_cannot_be_appended(self):
+        _,old=self.safe_abort()
+        self.receipt().chmod(0o600)
+        os.link(self.receipt(),self.journals/"alias")
+        state,info=self.run_execute()
+        self.assertEqual(state,"WAIT_PROOF")
+        self.assertTrue(self.src.exists());self.assertEqual(self.receipt().read_bytes(),old)
+
+    def test_safe_abort_retry_write_failure_after_unlink_is_ambiguous(self):
+        _,old=self.safe_abort()
+        def fail(stream,event,**kw):
+            if event=="REMOVED":raise OSError("synthetic result failure")
+            audit(stream,event,**kw)
+        self.adapter.audit.audit=fail
+        state,info=self.run_execute()
+        self.assertEqual(state,"WAIT_PROOF")
+        self.assertEqual(self.events(),["INTENT","SAFE_ABORT","INTENT"])
+        self.assertFalse(self.src.exists());self.assert_keepers()
+        self.assertEqual(self.run_execute(info)[1]["blocked"],{"INTERRUPTED_RECEIPT":1})
+
+    def test_safe_abort_cannot_run_without_current_exact_approval(self):
+        _,old=self.safe_abort()
+        self.grant=None
+        self.assertEqual(self.run_execute()[0],"WAIT_APPROVAL")
+        self.assertTrue(self.src.exists());self.assertEqual(self.receipt().read_bytes(),old)
+
     def test_exact_grant_and_real_unlink(self):
         state,info=self.run_execute()
         self.assertEqual((state,info['removed']),('DONE',1))

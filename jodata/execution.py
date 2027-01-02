@@ -17,19 +17,11 @@ import sqlite3
 import stat
 import subprocess
 import time
+from .recovery_plan import receipt_chain,MAX_SAFE_ABORTS,SAFE_ABORT_REASON
 
 # These are the only explicitly allowlisted human-readable diagnostics
 # emitted by scoped_directory. Keep the writer and display validator aligned.
 _DIRECTORY_DIAGNOSTIC_CODES = frozenset({"directory device changed","Invalid directory scope"})
-
-def _receipt_object(pairs):
-    record={}
-    for key,value in pairs:
-        if key in record:
-            raise ValueError("RECEIPT_DUPLICATE_KEY")
-        record[key]=value
-    return record
-
 
 def receipt_observation(adapter, receipt, pin, attempt_pin, index, entry):
     """Classify a journal already in the approved directory, without changing it."""
@@ -37,20 +29,44 @@ def receipt_observation(adapter, receipt, pin, attempt_pin, index, entry):
          "attempt_sha256":attempt_pin,"state":"INVALID_RECEIPT"}
     try:
         journal=adapter.read_private(receipt,8192)
-        events=[json.loads(line.decode("utf-8"),object_pairs_hook=_receipt_object)
-                for line in journal.split(b"\n")[:-1]] if journal.endswith(b"\n") else []
+        events,state,aborts=receipt_chain(journal,attempt_pin,index)
     except (OSError,ValueError,TypeError,UnicodeError,RecursionError):
         return row
-    if not all(isinstance(x,dict) and x.get("manifest_sha256")==attempt_pin
-               and type(x.get("index")) is int and x["index"]==index for x in events):
-        return row
-    if len(events)==2 and events[0].get("event")=="INTENT" and events[1].get("event")=="REMOVED":
-        if type(events[1].get("allocated_bytes")) is int and events[1]["allocated_bytes"]==entry["allocated_bytes"]:
+    if state=="REMOVED":
+        if type(events[-1].get("allocated_bytes")) is int and events[-1]["allocated_bytes"]==entry["allocated_bytes"]:
             row["state"]="REMOVED"
-    elif len(events)==1 and events[0].get("event")=="INTENT":
-        row["state"]="INTENT_ONLY"
+    elif state in ("INTENT_ONLY","SAFE_ABORT"):
+        row["state"]=state
         row["receipt_sha256"]=hashlib.sha256(journal).hexdigest()
+        if state=="SAFE_ABORT":row["safe_aborts"]=aborts
     return row
+
+
+def open_retry_receipt(receipt,expected,attempt,index):
+    """Open the same private journal for append, only after exact abort proof."""
+    fd=os.open(receipt,os.O_RDWR|os.O_APPEND|os.O_NOFOLLOW|os.O_NONBLOCK|os.O_CLOEXEC)
+    try:
+        before=os.fstat(fd)
+        if (not stat.S_ISREG(before.st_mode) or before.st_uid!=os.getuid()
+                or before.st_mode&0o077 or before.st_nlink!=1 or before.st_size>8192):
+            raise ValueError("RETRY_JOURNAL_IDENTITY")
+        raw=b""
+        while len(raw)<=8192:
+            block=os.read(fd,8193-len(raw))
+            if not block:break
+            raw+=block
+        _,state,aborts=receipt_chain(raw,attempt,index)
+        def identity(st):
+            return (st.st_dev,st.st_ino,st.st_mode,st.st_uid,st.st_nlink,
+                    st.st_size,st.st_mtime_ns,st.st_ctime_ns)
+        if (state!="SAFE_ABORT" or aborts!=expected["safe_aborts"]
+                or hashlib.sha256(raw).hexdigest()!=expected["receipt_sha256"]
+                or identity(before)!=identity(os.fstat(fd))
+                or identity(before)!=identity(receipt.lstat())):
+            raise ValueError("RETRY_JOURNAL_CHANGED")
+        return fd
+    except BaseException:
+        os.close(fd);raise
 
 
 def prior_diagnosis(row, progress, pin):
@@ -130,7 +146,9 @@ def execute(reports,mounted,health,progress=None,*,adapter):
     recovery=adapter.recovery_authority(reports,pin,entries)
     if recovery and not strict:
         raise ValueError("RECOVERY_REQUIRES_STRICT_REFERENCE")
-    total=0;done=0;waiting=Counter();pending=[];interrupted={}
+    total=0;done=0;waiting=Counter();pending=[];interrupted={};safe_retries={}
+    def safe_allowed(e):
+        return strict and getattr(adapter,"safe_retry_allowed",lambda *a:False)(reports,raw,pin,e)
     def report(state,info):
         # Diagnostic observations never affect admission, removal or recovery.
         if interrupted:
@@ -161,6 +179,9 @@ def execute(reports,mounted,health,progress=None,*,adapter):
             row=receipt_observation(adapter,receipt,pin,attempt_pin,i,e)
             if row["state"]=="REMOVED":
                 done+=1;total+=e["allocated_bytes"]
+            elif row["state"]=="SAFE_ABORT" and safe_allowed(e):
+                safe_retries[i]=row
+                pending.append((i,e,receipt))
             else:
                 waiting["INTERRUPTED_RECEIPT"]+=1
                 prior_diagnosis(row,progress,pin)
@@ -276,8 +297,10 @@ def execute(reports,mounted,health,progress=None,*,adapter):
                     raise ValueError("FRESH_REFERENCE_CHANGED")
                 phase="INTENT_WRITE"
                 before=os.fstatvfs(parent);free=before.f_bavail*before.f_frsize
-                fd=os.open(receipt,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600)
-                with os.fdopen(fd,"w") as stream:
+                retry=safe_retries.get(i)
+                fd=(open_retry_receipt(receipt,retry,attempt_pin,i) if retry else
+                    os.open(receipt,os.O_RDWR|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600))
+                with os.fdopen(fd,"a" if retry else "w") as stream:
                     adapter.audit.audit(stream,"INTENT",manifest_sha256=attempt_pin,index=i)
                     phase="INTENT_DIRECTORY_SYNC"
                     with adapter.autopilot.scoped_directory(reports,folder,folder.stat().st_dev) as journal_dir:
@@ -290,6 +313,24 @@ def execute(reports,mounted,health,progress=None,*,adapter):
                         raise ValueError("LAST_IDENTITY_CHANGED")
                     phase="REFERENCE_AFTER_INTENT"
                     if strict and not adapter.current_reference(fresh_proof,scan_entries,deadline):
+                        # This branch is reached only before the unlink call. Never
+                        # synthesize an abort from a prior status or an old intent.
+                        # Preserve every existing event; a failed/partial journal
+                        # write or an unpaired INTENT still requires manual recovery.
+                        if (safe_allowed(e) and (retry or {}).get("safe_aborts",0)<MAX_SAFE_ABORTS
+                                and keepers_unchanged()):
+                            retained=os.stat(source.name,dir_fd=parent,follow_symlinks=False)
+                            if (stat.S_ISREG(retained.st_mode) and retained.st_uid==os.getuid()
+                                    and retained.st_nlink==1 and
+                                    list(adapter.audit.inode_fields(retained))==e["fingerprints"][role]):
+                                # INTENT was flushed and synced. Bind the abort to
+                                # every byte preceding it, including earlier retries.
+                                prior=os.pread(stream.fileno(),8193,0)
+                                _,state,aborts=receipt_chain(prior,attempt_pin,i)
+                                if state!="INTENT_ONLY" or aborts!=(retry or {}).get("safe_aborts",0):
+                                    raise ValueError("RETRY_JOURNAL_CHANGED")
+                                adapter.audit.audit(stream,"SAFE_ABORT",manifest_sha256=attempt_pin,index=i,
+                                                    reason=SAFE_ABORT_REASON,prior_sha256=hashlib.sha256(prior).hexdigest())
                         raise ValueError("FRESH_REFERENCE_CHANGED_AFTER_INTENT")
                     phase="LAST_IDENTITY"
                     last=os.stat(source.name,dir_fd=parent,follow_symlinks=False)
@@ -320,7 +361,7 @@ def execute(reports,mounted,health,progress=None,*,adapter):
             # An ambiguous remove or result-write failure stays blocked.
             if receipt.parent==folder and os.path.lexists(receipt):
                 row=receipt_observation(adapter,receipt,pin,attempt_pin,i,e)
-                if row["state"]!="REMOVED":
+                if row["state"] not in ("REMOVED","SAFE_ABORT"):
                     if row["state"]=="INTENT_ONLY" and strict and diagnostic is not None:
                         row["diagnostic"]=dict(diagnostic)
                     interrupted[i]=row

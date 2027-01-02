@@ -397,8 +397,13 @@ def approved_cleanup_window(db,now,reports,*,resource_window):
         entries=batch.exact_plan(raw,pin)["entries"]
         if any(e["source"] in protected for e in entries):return None,False
         attempts=batch.recovery_authority(current,pin,entries)
-        if not any(not os.path.lexists(batch.effective_journal(current,pin,i,attempts)[1])
-                   for i in range(len(entries))):
+        from jodata_core.execution import receipt_observation
+        def ready(i,e):
+            attempt,path=batch.effective_journal(current,pin,i,attempts)
+            if not os.path.lexists(path):return True
+            return (e.get("source_role")=="NVMe_OS" and batch.media_scope_hint(e) and
+                    receipt_observation(batch,path,pin,attempt,i,e)["state"]=="SAFE_ABORT")
+        if not any(ready(i,e) for i,e in enumerate(entries)):
             return None,False
         if quiet:return None,True
         # The exact approval is still checked by the executor. This only

@@ -19,21 +19,52 @@ def _unique_object(pairs):
     return obj
 
 
+MAX_SAFE_ABORTS = 3
+SAFE_ABORT_REASON = "REFERENCE_CHANGED_BEFORE_UNLINK"
+
+
+def receipt_chain(raw,attempt,index):
+    """Bounded append-only journal grammar. A bare INTENT is never retryable."""
+    if not isinstance(raw,bytes) or not raw.endswith(b"\n") or len(raw)>8192:
+        raise ValueError("RECEIPT_FORMAT")
+    lines=raw[:-1].split(b"\n")
+    records=[json.loads(line.decode("utf-8"),object_pairs_hook=_unique_object) for line in lines]
+    if not 1<=len(records)<=2*MAX_SAFE_ABORTS+2:
+        raise ValueError("RECEIPT_LIMIT")
+    state="START";aborts=0;prefix=b""
+    for line,event in zip(lines,records):
+        if (not isinstance(event,dict) or event.get("manifest_sha256")!=attempt
+                or type(event.get("index")) is not int or event["index"]!=index):
+            raise ValueError("RECEIPT_BINDING")
+        name=event.get("event")
+        if name=="INTENT" and state in ("START","SAFE_ABORT"):
+            state="INTENT_ONLY"
+        elif name=="SAFE_ABORT" and state=="INTENT_ONLY":
+            if (event.get("reason")!=SAFE_ABORT_REASON or
+                    set(event)-{"event","manifest_sha256","index","reason","prior_sha256","utc"} or
+                    event.get("prior_sha256")!=hashlib.sha256(prefix).hexdigest() or
+                    aborts>=MAX_SAFE_ABORTS):
+                raise ValueError("RECEIPT_ABORT")
+            aborts+=1;state="SAFE_ABORT"
+        elif name=="REMOVED" and state=="INTENT_ONLY":
+            state="REMOVED"
+        else:
+            raise ValueError("RECEIPT_SEQUENCE")
+        prefix+=line+b"\n"
+    return records,state,aborts
+
+
 def _valid_intent(prior, events, digest, original_pin, index):
     if (not isinstance(prior, bytes) or hashlib.sha256(prior).hexdigest() != digest
-            or not isinstance(events, (list, tuple)) or len(events) != 1
-            or not isinstance(events[0], dict) or len(prior.splitlines()) != 1):
+            or not isinstance(events, (list, tuple))):
         return False
     try:
-        record = json.loads(prior.decode('utf-8'), object_pairs_hook=_unique_object)
-        if (not isinstance(record, dict) or record.get('event') != 'INTENT'
-                or record.get('manifest_sha256') != original_pin
-                or type(record.get('index')) is not int or record['index'] != index):
+        records,state,_=receipt_chain(prior,original_pin,index)
+        if state!="INTENT_ONLY" or len(records)!=len(events):
             return False
-        # Compare the entire event without treating JSON booleans as integers.
-        return (json.dumps(record, sort_keys=True, allow_nan=False)
-                == json.dumps(events[0], sort_keys=True, allow_nan=False))
-    except (ValueError, TypeError, RecursionError):
+        return (json.dumps(records, sort_keys=True, allow_nan=False)
+                == json.dumps(list(events), sort_keys=True, allow_nan=False))
+    except (ValueError, TypeError, RecursionError, UnicodeError):
         return False
 
 
