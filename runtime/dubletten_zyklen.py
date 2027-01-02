@@ -150,6 +150,71 @@ def closed_empty(current):
     return "empty-"+hashlib.sha256(raw).hexdigest(),sources
 
 
+DEFERRED_CLOSE = "cycle-retention-deferred.json"
+
+
+def deferred_evidence(current):
+    """Bind the entire unapproved plan and evidence; never retire user files."""
+    import cycle7_manifest_gate as gate
+    folder=batch.approval_path(current).parent
+    if exists_strict(folder):
+        private_dir(folder)
+        if any(folder.iterdir()):
+            raise ValueError("DEFERRED_CYCLE_HAS_AUTHORITY_OR_RECEIPTS")
+    raw=batch.read_private(current/MANIFEST)
+    pin=hashlib.sha256(raw).hexdigest()
+    rows=batch.exact_plan(raw,pin)["entries"]
+    if not gate.regular_prepared_mode(current,raw,pin):
+        raise ValueError("DEFERRED_CYCLE_PREPARATION_REQUIRED")
+    held=sum(not batch.media_scope_hint(e) for e in rows)
+    if not held:
+        raise ValueError("DEFERRED_CYCLE_POLICY_NOT_APPLICABLE")
+    frozen_raw=batch.read_private(batch.frozen_path(current))
+    state_raw=batch.read_private(current/PROGRESS,4*batch.MAX_MANIFEST)
+    paths={p for e in rows for p in (e["source"],*e["copy_paths"].values())}
+    record={"schema":"jodata-retention-deferred-cycle-v1",
+            "manifest_sha256":pin,
+            "frozen_sha256":hashlib.sha256(frozen_raw).hexdigest(),
+            "progress_sha256":hashlib.sha256(state_raw).hexdigest(),
+            "retention_scope_held":held,"deferred_count":len(rows),
+            "deferred_bytes":sum(e["allocated_bytes"] for e in rows),
+            "removed":0,"approval":False,"data_action":"NONE"}
+    return record,paths
+
+
+def closed_deferred(current):
+    p=current/DEFERRED_CLOSE
+    if not exists_strict(p):
+        return None
+    raw=batch.read_private(p,8192)
+    record,paths=deferred_evidence(current)
+    if json.loads(raw)!=record:
+        raise ValueError("DEFERRED_CYCLE_DRIFT")
+    return "deferred-"+hashlib.sha256(raw).hexdigest(),paths
+
+
+def closed_review(current):
+    empty=closed_empty(current)
+    deferred=closed_deferred(current)
+    if empty is not None and deferred is not None:
+        raise ValueError("CYCLE_CLOSURE_CONFLICT")
+    return empty or deferred
+
+
+def defer_unapproved(current):
+    if not exists_strict(current/MANIFEST) or exists_strict(batch.approval_path(current)):
+        return None
+    raw=batch.read_private(current/MANIFEST)
+    pin=hashlib.sha256(raw).hexdigest()
+    entries=batch.exact_plan(raw,pin)["entries"]
+    if all(batch.media_scope_hint(e) for e in entries):
+        return None
+    record,_=deferred_evidence(current)
+    import cycle7_manifest_gate as gate
+    gate.exclusive(current/DEFERRED_CLOSE,(json.dumps(record,sort_keys=True)+"\n").encode())
+    return record
+
+
 def new_candidates(reports,excluded):
     raw=batch.read_private(reports/"dubletten_dauerbetrieb.json",4*batch.MAX_MANIFEST)
     report=json.loads(raw)
@@ -158,7 +223,7 @@ def new_candidates(reports,excluded):
             entry=batch.candidate(row)
         except (ValueError,TypeError,KeyError):
             continue
-        if entry["source"] not in excluded:
+        if entry["source"] not in excluded and batch.media_scope_hint(entry):
             return True
     return False
 
@@ -183,7 +248,7 @@ def context(reports, *, create=False, mounted=None):
     current=reports
     protected=set();count=0;number=0;seen=set()
     for _ in range(MAX_CYCLES):
-        empty=closed_empty(current)
+        empty=closed_review(current)
         if empty is not None:
             pin,sources=empty
             if pin in seen:
@@ -226,10 +291,26 @@ def context(reports, *, create=False, mounted=None):
 
 def prepare(reports,progress,mounted):
     current,protected,prior_count,number=context(reports,create=True,mounted=mounted)
-    if closed_empty(current) is not None:
-        return "WAIT_PROOF",{"reason":"CLOSED_EMPTY_WAIT_NEW_CANDIDATES","cycle":number+1,
+    if closed_review(current) is not None:
+        return "WAIT_PROOF",{"reason":"CLOSED_REVIEW_WAIT_NEW_CANDIDATES","cycle":number+1,
                               "prior_completed_files":prior_count,"data_action":"NONE"}
-    state,info=batch.prepare(current,progress,mounted,report_source=reports,protected=protected)
+    record=defer_unapproved(current)
+    if record is not None:
+        child,_,_,next_number=context(reports,create=True,mounted=mounted)
+        return ("CONTINUE" if child!=current else "WAIT_PROOF"),{
+            **record,"reason":"UNAPPROVED_RETENTION_CYCLE_DEFERRED",
+            "cycle":next_number+1,"prior_completed_files":prior_count}
+    state,info=batch.prepare(current,progress,mounted,report_source=reports,protected=protected,
+                             eligible=batch.media_scope_hint)
+    # Previously frozen mixed rows can finish preparation without rewriting
+    # their evidence. They are then deferred, not offered as a new grant.
+    if state=="DONE" and not exists_strict(batch.approval_path(current)):
+        record=defer_unapproved(current)
+        if record is not None:
+            child,_,_,next_number=context(reports,create=True,mounted=mounted)
+            return ("CONTINUE" if child!=current else "WAIT_PROOF"),{
+                **record,"reason":"UNAPPROVED_RETENTION_CYCLE_DEFERRED",
+                "cycle":next_number+1,"prior_completed_files":prior_count}
     if (state=="WAIT_PROOF" and info.get("reason")=="NO_ELIGIBLE_ENTRIES"
             and info.get("blocked_count")==0
             and info.get("checked")==info.get("total")==info.get("reference_blocked_count")
@@ -244,8 +325,8 @@ def prepare(reports,progress,mounted):
 
 def execute(reports,mounted,health,progress=None):
     current,protected,prior_count,number=context(reports)
-    if closed_empty(current) is not None:
-        return "WAIT_APPROVAL",{"reason":"CLOSED_EMPTY_NO_APPROVAL","cycle":number+1,
+    if closed_review(current) is not None:
+        return "WAIT_APPROVAL",{"reason":"CLOSED_REVIEW_NO_APPROVAL","cycle":number+1,
                                  "prior_completed_files":prior_count,"data_action":"NONE"}
     result=completed(current)
     if result is not None:
@@ -259,11 +340,15 @@ def execute(reports,mounted,health,progress=None):
         if any(e["source"] in protected for e in entries):
             raise ValueError("PREVIOUS_CYCLE_PATH")
     state,info=batch.execute(current,mounted,health,progress)
+    if state=="DONE":
+        finished=completed(current)
+        if finished is not None:
+            info={**info,"completed_files_all_cycles":prior_count+len(finished[1])}
     return state,{**info,"prior_completed_files":prior_count,"cycle":number+1}
 
 def register(reports,manifest,pin):
     current,protected,_,_=context(reports)
-    if closed_empty(current) is not None or completed(current) is not None:
+    if closed_review(current) is not None or completed(current) is not None:
         raise ValueError("CYCLE_ALREADY_COMPLETE")
     prepared=current/MANIFEST
     if manifest.absolute()!=prepared.absolute():
@@ -273,6 +358,8 @@ def register(reports,manifest,pin):
     import cycle7_manifest_gate as gate
     if not gate.prepared_mode(current,raw,pin):
         raise ValueError("FRESH_PREPARATION_REQUIRED")
+    if not all(batch.media_scope_hint(e) for e in entries):
+        raise ValueError("RETENTION_CLASS_REQUIRES_SEPARATE_PROOF")
     if any(e["source"] in protected for e in entries):
         raise ValueError("PREVIOUS_CYCLE_PATH")
     batch.approval.register(current,prepared,pin,validate=batch.exact_plan,

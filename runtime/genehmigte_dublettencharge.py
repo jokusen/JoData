@@ -154,7 +154,18 @@ def review_rows(report):
         yield from group["entries"]
 
 
-def freeze(reports, *, report_source=None, protected=()):
+def media_scope_hint(entry):
+    """Conservative admission hint, never a data-class or deletion proof.
+
+    The two-keeper workflow cannot certify original plus two backups for
+    photos/documents. Unknown or mixed suffixes stay out of new grants too.
+    """
+    from retention_catalog import MEDIA
+    return all(Path(path).suffix.lower() in MEDIA for path in
+               (entry["source"],*entry["copy_paths"].values()))
+
+
+def freeze(reports, *, report_source=None, protected=(), eligible=None):
     p=frozen_path(reports)
     if p.exists():
         return json.loads(read_private(p))
@@ -165,6 +176,8 @@ def freeze(reports, *, report_source=None, protected=()):
             row=candidate(e)
             if row["source"] in protected:
                 skips["PREVIOUS_CYCLE_PATH"]+=1
+            elif eligible is not None and not eligible(row):
+                skips["RETENTION_CLASS_REQUIRES_SEPARATE_PROOF"]+=1
             else:
                 candidates.append(row)
         except (ValueError,TypeError,KeyError) as exc:skips[str(exc)]+=1
@@ -270,8 +283,8 @@ def preserve_unapproved_legacy_manifest(reports,path,raw,pin):
     return True
 
 
-def prepare(reports,progress,mounted, *, report_source=None, protected=()):
-    frozen=freeze(reports,report_source=report_source,protected=protected)
+def prepare(reports,progress,mounted, *, report_source=None, protected=(), eligible=None):
+    frozen=freeze(reports,report_source=report_source,protected=protected,eligible=eligible)
     entries=frozen["entries"]
     if not entries:
         return "WAIT_PROOF",{"reason":"NO_NEW_ELIGIBLE_ENTRIES","excluded":frozen["excluded"],"data_action":"NONE"}

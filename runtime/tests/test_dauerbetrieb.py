@@ -159,6 +159,22 @@ class DurableQueueTests(unittest.TestCase):
         scheduler.finish(self.db,self.job(cloud),"DONE",dict(evidence,generation="third"),self.clock)
         self.assertEqual(self.job(name)["due"],self.clock+1800)
 
+    def test_completed_duplicate_cycle_wakes_only_existing_preparation(self):
+        name="dubletten-ausfuehrung";prep="dubletten-pruefung"
+        scheduler.register(self.db,{name:("none",3,300,0),prep:("analyse",2,3600,0)},self.clock)
+        self.db.execute("UPDATE jobs SET state='DONE',due=? WHERE name=?",(self.clock+3600,prep))
+        result={"removed":2,"completed_files_all_cycles":458}
+        scheduler.finish(self.db,self.job(name),"WAIT_PROOF",result,self.clock)
+        self.assertEqual(self.job(prep)["due"],self.clock+3600)
+        # A partial report cannot trigger the dependency. A new complete
+        # receipt count is distinct from a previous incomplete observation.
+        result["completed_files_all_cycles"]=459
+        scheduler.finish(self.db,self.job(name),"DONE",result,self.clock)
+        self.assertEqual(self.job(prep)["due"],self.clock)
+        self.db.execute("UPDATE jobs SET due=? WHERE name=?",(self.clock+3600,prep))
+        scheduler.finish(self.db,self.job(name),"DONE",result,self.clock)
+        self.assertEqual(self.job(prep)["due"],self.clock+3600)
+
     def test_media_and_approval_wait_without_blocking_safe_work(self):
         captured = []
         outcomes = {"volume": "WAIT_MEDIA", "approved": "WAIT_APPROVAL", "safe": "DONE"}
