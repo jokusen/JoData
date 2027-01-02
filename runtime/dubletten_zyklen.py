@@ -153,14 +153,13 @@ def closed_empty(current):
 def new_candidates(reports,excluded):
     raw=batch.read_private(reports/"dubletten_dauerbetrieb.json",4*batch.MAX_MANIFEST)
     report=json.loads(raw)
-    for group in report["review_batches"]:
-        for row in group["entries"]:
-            try:
-                entry=batch.candidate(row)
-            except (ValueError,TypeError,KeyError):
-                continue
-            if entry["source"] not in excluded:
-                return True
+    for row in batch.review_rows(report):
+        try:
+            entry=batch.candidate(row)
+        except (ValueError,TypeError,KeyError):
+            continue
+        if entry["source"] not in excluded:
+            return True
     return False
 
 

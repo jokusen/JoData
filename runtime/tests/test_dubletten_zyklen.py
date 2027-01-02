@@ -76,6 +76,22 @@ class CycleTests(unittest.TestCase):
         with patch.object(z,"confirm_previous",side_effect=ValueError("PREVIOUS_KEEPER_CHANGED")):
             with self.assertRaises(ValueError):z.context(self.reports,create=True,mounted=None)
         self.assertFalse((self.reports/"dubletten-zyklen").exists())
+    def test_priority_pool_used_with_normal_pages_without_changing_existing_plan(self):
+        small=self.row("small.jpg",4096)
+        large=self.row("large.jpg",256*1024**2)
+        report=self.reports/"dubletten_dauerbetrieb.json"
+        report.write_text(json.dumps({"updated":"fresh",
+            "priority_review_batches":[{"entries":[large]}],
+            "review_batches":[{"entries":[small,large]}]}));report.chmod(0o600)
+        self.assertTrue(z.new_candidates(self.reports,{small["source"]}))
+        frozen=b.freeze(self.reports)
+        self.assertEqual([x["source"] for x in frozen["entries"]],[large["source"],small["source"]])
+        original=b.frozen_path(self.reports).read_bytes()
+        report.write_text(json.dumps({"updated":"next","review_batches":[{"entries":[small]}]}))
+        self.assertEqual(b.freeze(self.reports),frozen)
+        self.assertEqual(b.frozen_path(self.reports).read_bytes(),original)
+        self.assertFalse(b.approval_path(self.reports).exists())
+
     def test_limits_and_old_sources_excluded(self):
         rows=[self.row(str(i)+".jpg",b.GIB) for i in range(12)]
         self.report(rows)

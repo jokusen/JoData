@@ -148,22 +148,27 @@ def read_private(path,max_bytes=MAX_MANIFEST):
     return approval_io.read_private(path,max_bytes)
 
 
+def review_rows(report):
+    """Priority and ordinary pages share the same exact candidate validation."""
+    for group in [*report.get("priority_review_batches",[]),*report["review_batches"]]:
+        yield from group["entries"]
+
+
 def freeze(reports, *, report_source=None, protected=()):
     p=frozen_path(reports)
     if p.exists():
         return json.loads(read_private(p))
     r=json.loads(read_private((report_source or reports)/"dubletten_dauerbetrieb.json",4*MAX_MANIFEST))
     candidates=[];skips=Counter()
-    for b in r["review_batches"]:
-        for e in b["entries"]:
-            try:
-                row=candidate(e)
-                if row["source"] in protected:
-                    skips["PREVIOUS_CYCLE_PATH"]+=1
-                else:
-                    candidates.append(row)
-            except (ValueError,TypeError,KeyError) as exc:skips[str(exc)]+=1
-    candidates.sort(key=lambda e:(-e["allocated_bytes"],e["source"]))
+    for e in review_rows(r):
+        try:
+            row=candidate(e)
+            if row["source"] in protected:
+                skips["PREVIOUS_CYCLE_PATH"]+=1
+            else:
+                candidates.append(row)
+        except (ValueError,TypeError,KeyError) as exc:skips[str(exc)]+=1
+    candidates.sort(key=lambda e:(e["source_role"]!="NVMe_OS",-e["allocated_bytes"],e["source"]))
     entries=[];sources=set();keepers=set();size=0
     for e in candidates:
         copies=set(e["copy_paths"].values())

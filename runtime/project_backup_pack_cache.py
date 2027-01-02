@@ -372,9 +372,9 @@ def tick(jobs, progress, lock, *, probe=remote_probe):
             skipped += len(paths)-len(relevant)
             matching += len(relevant)
             if relevant:
-                # Preserve cursor positions within mixed projects, but never
-                # spend a proof attempt on a known layout miss.
-                candidates.extend((project+"/"+p.name,project,p,p in relevant) for p in paths)
+                # A known layout miss is not work. Keep the existing keyset
+                # cursor, but choose the next actual layout match in this slot.
+                candidates.extend((project+"/"+p.name,project,p) for p in relevant)
     if not candidates and skipped:
         return "DONE", {"cursor":"","reclaimed_bytes":0,"without_layout":skipped,
                         "matching_layout":0,"proof_attempted":False,
@@ -387,12 +387,10 @@ def tick(jobs, progress, lock, *, probe=remote_probe):
     if type(cursor) is not str or len(cursor)>256:
         cursor=""
     selected=next((x for x in candidates if x[0]>cursor),None)
-    key,project,pack,has_layout=selected or candidates[0]
+    key,project,pack=selected or candidates[0]
     result=dict(cursor=key,project=project,reclaimed_bytes=0,without_layout=skipped,
-                matching_layout=matching,proof_attempted=has_layout,
+                matching_layout=matching,proof_attempted=True,
                 cursor_wrapped=selected is None)
-    if not has_layout:
-        return "DONE",dict(result,reason="CANDIDATE_WITHOUT_LAYOUT")
     amount=reclaim_one(jobs.STORE,jobs.REPORTS,project,lock,probe=probe,pack=pack)
     if not amount and not journal_clear(jobs.REPORTS):
         return "WAIT_PROOF", {"reason":"TRANSPORT_CACHE_RECONCILIATION_REQUIRED"}
