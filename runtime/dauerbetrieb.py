@@ -364,6 +364,50 @@ def newly_authorized_recovery(db, now, reports):
         return None
 
 
+def approved_cleanup_window(db,now,reports,*,resource_window):
+    """Offer the existing exact, uncompleted cleanup first in a quiet window.
+
+    A short quiet period after IO pressure prevents the scheduler itself from
+    immediately starting another heavy scan. No new authority, state reset,
+    media access or weakening of the executor's independent checks.
+    """
+    row=db.execute("""SELECT * FROM jobs WHERE name='dubletten-ausfuehrung'
+        AND group_name='none' AND priority=3
+        AND state IN ('READY','CONTINUE','WAIT_APPROVAL','WAIT_PROOF','WAIT_RESOURCES','RETRY')""").fetchone()
+    if row is None:return None,False
+    try:
+        previous=json.loads(row["progress"])
+        if not isinstance(previous,dict):return None,False
+        io_wait=(row["state"]=="WAIT_RESOURCES" and previous.get("reason")=="IO_PRESSURE"
+                 and row["last_finished"] is not None)
+        elapsed=now-row["last_finished"] if io_wait else None
+        due=row["due"]<=now
+        early=io_wait and 20<=elapsed and resource_window
+        quiet=io_wait and 0<=elapsed<60 and not early and not due
+        if not (due or early or quiet):return None,False
+        current,protected,_,_=dubletten_zyklen.context(reports)
+        batch=genehmigte_dublettencharge
+        env=batch.approval.read_envelope(batch.approval_path(current),max_manifest_bytes=batch.MAX_MANIFEST)
+        if env is None:return None,False
+        pin,raw=env
+        if io_wait and previous.get("manifest_sha256")!=pin:return None,False
+        if batch.read_private(current/dubletten_zyklen.MANIFEST)!=raw:return None,False
+        import cycle7_manifest_gate as gate
+        if not gate.prepared_mode(current,raw,pin):return None,False
+        entries=batch.exact_plan(raw,pin)["entries"]
+        if any(e["source"] in protected for e in entries):return None,False
+        attempts=batch.recovery_authority(current,pin,entries)
+        if not any(not os.path.lexists(batch.effective_journal(current,pin,i,attempts)[1])
+                   for i in range(len(entries))):
+            return None,False
+        if quiet:return None,True
+        # The exact approval is still checked by the executor. This only
+        # chooses its slot, including a due attempt that records resource wait.
+        return row,False
+    except (OSError,ValueError,TypeError,KeyError,sqlite3.Error):
+        return None,False
+
+
 def claim(db, now, *, migration_window=False, recovery_reports=None):
     with db:
         job = db.execute("""
@@ -373,12 +417,32 @@ def claim(db, now, *, migration_window=False, recovery_reports=None):
         recovery = (newly_authorized_recovery(db, now, recovery_reports)
                     if recovery_reports is not None and (job is None or job["priority"] != 0)
                     else None)
+        cleanup,quiet=(None,False)
+        if recovery is None and recovery_reports is not None and (job is None or job["priority"]!=0):
+            cleanup,quiet=approved_cleanup_window(db,now,recovery_reports,resource_window=migration_window)
         if recovery is not None:
             job = recovery
+        elif quiet:
+            # Priority-zero health/reserve jobs are already excluded above.
+            # Leave every ordinary due date intact for at most 60 seconds.
+            return None
+        elif cleanup is not None:
+            # Preserve ordinary progress: after four cleanup attempts, offer
+            # one ordinary already-due slot if it exists. No migration boost.
+            if cleanup["attempts"]%5==4:
+                ordinary=db.execute("""SELECT * FROM jobs WHERE due<=? AND state!='RUNNING'
+                    AND name!='dubletten-ausfuehrung'
+                    ORDER BY CASE WHEN priority=0 THEN 0 ELSE 1 END,(priority*45+due),due,name LIMIT 1""",(now,)).fetchone()
+                if (ordinary is not None and cleanup["last_started"] is not None
+                        and db.execute("""SELECT 1 FROM jobs WHERE name!='dubletten-ausfuehrung'
+                            AND priority!=0 AND last_started>? LIMIT 1""",(cleanup["last_started"],)).fetchone() is None):
+                    job=ordinary
+                else:job=cleanup
+            else:job=cleanup
         elif (job is not None and job["priority"] != 0
                 and job["name"] != "projekt-transportcache"):
             job = due_cache_under_pressure(db, now) or job
-        if recovery is None and migration_window and (job is None or job["priority"] != 0):
+        if recovery is None and cleanup is None and migration_window and (job is None or job["priority"] != 0):
             preferred = migration_window_candidate(db,now,competing=job is not None and job["name"]!=MIGRATION_WINDOW_JOB)
             if preferred is not None:
                 job = preferred
