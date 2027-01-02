@@ -14,7 +14,7 @@ class CycleTests(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.reports=Path(self.temp.name)
         self.root=b.SOURCES["NVMe_OS"][0]
-    def row(self,name="x.jpg",size=4096):
+    def row(self,name="x.mp4",size=4096):
         return dict(source_role="NVMe_OS",source=str(self.root/name),bytes=size,
             allocated_bytes=size,sha256="a"*64,copy_paths={
                 "SanDisk_RO":str(Path(b.bv.MEDIA["SanDisk_RO"][0])/name),
@@ -41,7 +41,7 @@ class CycleTests(unittest.TestCase):
         p=self.reports/"dubletten_dauerbetrieb.json"
         p.write_text(json.dumps({"updated":"fresh","review_batches":[{"entries":rows}]}));p.chmod(0o600)
     def test_incomplete_approved_cycle_not_rotated(self):
-        self.old([self.row(),self.row("y.jpg")],1)
+        self.old([self.row(),self.row("y.mp4")],1)
         with patch.object(z,"confirm_previous") as confirm:
             current,protected,count,number=z.context(self.reports,create=True,mounted=None)
             self.assertEqual((current,count,number),(self.reports,0,0))
@@ -61,12 +61,12 @@ class CycleTests(unittest.TestCase):
         self.assertFalse(b.approval_path(child).exists())
         self.assertEqual(z.execute(self.reports,None,lambda:{})[0],"WAIT_APPROVAL")
         with self.assertRaises(ValueError):z.register(self.reports,old,pin)
-        p,newpin=self.manifest(child,[self.row("new.jpg")])
+        p,newpin=self.manifest(child,[self.row("new.mp4")])
         with patch("cycle7_manifest_gate.prepared_mode",return_value=True):
             z.register(self.reports,p,newpin)
         self.assertEqual(b.approval.read_envelope(b.approval_path(child),max_manifest_bytes=b.MAX_MANIFEST)[0],newpin)
         self.assertEqual(b.approval.read_envelope(b.approval_path(self.reports),max_manifest_bytes=b.MAX_MANIFEST)[0],pin)
-        self.receipts(child,newpin,[self.row("new.jpg")])
+        self.receipts(child,newpin,[self.row("new.mp4")])
         with patch.object(z,"confirm_previous"):
             third,protected,count,number=z.context(self.reports,create=True,mounted=None)
         self.assertEqual(third,self.reports/"dubletten-zyklen"/newpin)
@@ -77,8 +77,8 @@ class CycleTests(unittest.TestCase):
             with self.assertRaises(ValueError):z.context(self.reports,create=True,mounted=None)
         self.assertFalse((self.reports/"dubletten-zyklen").exists())
     def test_priority_pool_used_with_normal_pages_without_changing_existing_plan(self):
-        small=self.row("small.jpg",4096)
-        large=self.row("large.jpg",256*1024**2)
+        small=self.row("small.mp4",4096)
+        large=self.row("large.mp4",256*1024**2)
         report=self.reports/"dubletten_dauerbetrieb.json"
         report.write_text(json.dumps({"updated":"fresh",
             "priority_review_batches":[{"entries":[large]}],
@@ -93,7 +93,7 @@ class CycleTests(unittest.TestCase):
         self.assertFalse(b.approval_path(self.reports).exists())
 
     def test_limits_and_old_sources_excluded(self):
-        rows=[self.row(str(i)+".jpg",b.GIB) for i in range(12)]
+        rows=[self.row(str(i)+".mp4",b.GIB) for i in range(12)]
         self.report(rows)
         folder=self.reports/"new";folder.mkdir(mode=0o700)
         result=b.freeze(folder,report_source=self.reports,protected={rows[0]["source"]})
@@ -106,10 +106,10 @@ class CycleTests(unittest.TestCase):
         state,info=b.prepare(folder,{},None,report_source=self.reports,protected={row["source"]})
         self.assertEqual(state,"WAIT_PROOF")
         self.assertFalse(b.frozen_path(folder).exists())
-        self.report([self.row("new.jpg")])
+        self.report([self.row("new.mp4")])
         self.assertEqual(len(b.freeze(folder,report_source=self.reports)["entries"]),1)
     def test_reference_windows_persist(self):
-        rows=[self.row(str(i)+".jpg") for i in range(10)]
+        rows=[self.row(str(i)+".mp4") for i in range(10)]
         self.report(rows)
         proofs={e["source"]:e for e in rows}
         with patch.object(b,"verify_entry",side_effect=lambda e,*args:proofs[e["source"]]) as verify, patch.object(
@@ -137,7 +137,7 @@ class CycleTests(unittest.TestCase):
         row=self.empty_fixture()
         self.assertFalse((self.reports/z.EMPTY_CLOSE).exists())
         old=b.frozen_path(self.reports).read_bytes()
-        self.report([row,self.row("new.jpg")])
+        self.report([row,self.row("new.mp4")])
         state,info=z.prepare(self.reports,{},None)
         self.assertEqual((state,info["reason"]),("CONTINUE","EMPTY_CYCLE_CLOSED"))
         child,protected,count,n=z.context(self.reports)
@@ -146,14 +146,14 @@ class CycleTests(unittest.TestCase):
         self.assertEqual(b.frozen_path(self.reports).read_bytes(),old)
         self.assertFalse(b.approval_path(child).exists())
         self.assertEqual(z.execute(self.reports,None,lambda:{})[0],"WAIT_APPROVAL")
-        with patch.object(b,"verify_entry",return_value=self.row("new.jpg")),patch.object(b,"references",return_value=set()):
+        with patch.object(b,"verify_entry",return_value=self.row("new.mp4")),patch.object(b,"references",return_value=set()):
             state,info=z.prepare(self.reports,{},None)
         self.assertEqual((state,info["ready_count"]),("DONE",1))
         self.assertFalse(b.approval_path(child).exists())
 
     def test_empty_partial_or_approval_never_closes(self):
         row=self.empty_fixture()
-        self.report([row,self.row("new.jpg")])
+        self.report([row,self.row("new.mp4")])
         progress=self.reports/z.PROGRESS
         data=json.loads(progress.read_text());data["reference_cursor"]=0
         progress.write_text(json.dumps(data))
@@ -166,7 +166,7 @@ class CycleTests(unittest.TestCase):
 
     def test_marker_survives_interruption_before_successor(self):
         row=self.empty_fixture()
-        self.report([row,self.row("new.jpg")])
+        self.report([row,self.row("new.mp4")])
         self.assertTrue(z.close_empty(self.reports,self.reports,set()))
         self.assertEqual(z.execute(self.reports,None,lambda:{})[0],"WAIT_APPROVAL")
         child,protected,count,n=z.context(self.reports,create=True,mounted=None)
@@ -176,7 +176,7 @@ class CycleTests(unittest.TestCase):
 
     def test_closed_marker_drift_denied(self):
         row=self.empty_fixture()
-        self.report([row,self.row("new.jpg")])
+        self.report([row,self.row("new.mp4")])
         self.assertTrue(z.close_empty(self.reports,self.reports,set()))
         p=self.reports/z.PROGRESS
         p.write_bytes(p.read_bytes()+b" ")
@@ -185,14 +185,14 @@ class CycleTests(unittest.TestCase):
 
     def test_closed_marker_refuses_later_manifest(self):
         row=self.empty_fixture()
-        self.report([row,self.row("new.jpg")])
+        self.report([row,self.row("new.mp4")])
         self.assertTrue(z.close_empty(self.reports,self.reports,set()))
         p,pin=self.manifest(self.reports,[row])
         with self.assertRaisesRegex(ValueError,"EMPTY_CYCLE_HAS_AUTHORITY"):
             z.register(self.reports,p,pin)
 
     def test_regular_registration_requires_fresh_preparation_and_exact_subset(self):
-        rows=[self.row(),self.row("y.jpg")]
+        rows=[self.row(),self.row("y.mp4")]
         self.report(rows)
         path,pin=self.manifest(self.reports,rows)
         with self.assertRaisesRegex(ValueError,"FRESH_PREPARATION_REQUIRED"):
@@ -212,6 +212,59 @@ class CycleTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,"REGULAR_MANIFEST_BINDING"):
             b.strict_execution_mode(self.reports,raw,pin)
 
+    def mixed_prepared(self):
+        rows=[self.row("personal.jpg"),self.row("small.mp4")]
+        self.report(rows)
+        with patch.object(b,"verify_entry",side_effect=rows),patch.object(b,"references",return_value=set()):
+            state,info=b.prepare(self.reports,{},None)
+        self.assertEqual((state,info["ready_count"]),("DONE",2))
+        return rows,self.reports/z.MANIFEST,info["manifest_sha256"]
+
+    def test_unapproved_mixed_cycle_defers_and_preserves_every_original_record(self):
+        rows,manifest,pin=self.mixed_prepared()
+        records={p:p.read_bytes() for p in (manifest,b.frozen_path(self.reports),self.reports/z.PROGRESS)}
+        with self.assertRaisesRegex(ValueError,"RETENTION_CLASS_REQUIRES_SEPARATE_PROOF"):
+            z.register(self.reports,manifest,pin)
+        large=self.row("large.mp4",256*1024**2)
+        photo=self.row("another.jpg",512*1024**2)
+        self.report([large,photo])
+        state,info=z.prepare(self.reports,{},None)
+        self.assertEqual((state,info["reason"],info["removed"]),("CONTINUE","UNAPPROVED_RETENTION_CYCLE_DEFERRED",0))
+        child,protected,count,n=z.context(self.reports)
+        self.assertEqual((count,n),(0,1))
+        self.assertTrue(all(e["source"] in protected for e in rows))
+        self.assertTrue(all(p.read_bytes()==raw for p,raw in records.items()))
+        self.assertFalse(b.approval_path(self.reports).exists())
+        self.assertEqual(z.execute(self.reports,None,lambda:{})[0],"WAIT_APPROVAL")
+        with self.assertRaisesRegex(ValueError,"NOT_ACTIVE_CYCLE_MANIFEST"):
+            z.register(self.reports,manifest,pin)
+        with patch.object(b,"verify_entry",return_value=large) as verify,patch.object(b,"references",return_value=set()):
+            state,info=z.prepare(self.reports,{},None)
+        self.assertEqual((state,info["ready_count"]),("DONE",1))
+        self.assertEqual(verify.call_args.args[0],b.candidate(large))
+        self.assertFalse(b.approval_path(child).exists())
+
+    def test_deferred_cycle_refuses_receipts_and_detects_drift(self):
+        _,manifest,pin=self.mixed_prepared()
+        folder=b.approval_path(self.reports).parent;folder.mkdir(mode=0o700)
+        receipt=folder/"unknown.jsonl";receipt.write_text("{}")
+        with self.assertRaisesRegex(ValueError,"DEFERRED_CYCLE_HAS_AUTHORITY_OR_RECEIPTS"):
+            z.defer_unapproved(self.reports)
+        self.assertFalse((self.reports/z.DEFERRED_CLOSE).exists())
+        receipt.unlink()
+        self.assertIsNotNone(z.defer_unapproved(self.reports))
+        progress=self.reports/z.PROGRESS;progress.write_bytes(progress.read_bytes()+b" ")
+        with self.assertRaisesRegex(ValueError,"DEFERRED_CYCLE_DRIFT"):
+            z.context(self.reports)
+
+    def test_existing_grant_is_never_deferred(self):
+        rows,manifest,pin=self.mixed_prepared()
+        b.approval.register(self.reports,manifest,pin,validate=b.exact_plan,
+            target_path=b.approval_path,max_manifest_bytes=b.MAX_MANIFEST)
+        self.assertIsNone(z.defer_unapproved(self.reports))
+        self.assertFalse((self.reports/z.DEFERRED_CLOSE).exists())
+        self.assertEqual(z.context(self.reports)[0],self.reports)
+
     def test_register_rejects_non_active_manifest(self):
         p,pin=self.manifest(self.reports,[self.row()])
         other=self.reports/"other.json"
@@ -221,7 +274,7 @@ class CycleTests(unittest.TestCase):
 
     def test_empty_evidence_rejects_receipts_and_blocked(self):
         row=self.empty_fixture()
-        self.report([row,self.row("new.jpg")])
+        self.report([row,self.row("new.mp4")])
         progress=self.reports/z.PROGRESS
         data=json.loads(progress.read_text());data["blocked"]={"0":"ValueError:x"}
         progress.write_text(json.dumps(data))

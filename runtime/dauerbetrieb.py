@@ -465,6 +465,21 @@ def idle_cache_backoff(job,state,progress,delay):
     return max(delay,(300,900,1800)[count-1]),progress
 
 
+def advance_duplicate_dependency(db,job,state,progress,now):
+    """Wake only the existing preparation after newly completed durable work."""
+    if job["name"]!="dubletten-ausfuehrung" or job["group_name"]!="none" or state!="DONE":
+        return
+    total=progress.get("completed_files_all_cycles")
+    removed=progress.get("removed")
+    if type(total) is not int or type(removed) is not int or not 0<removed<=total:
+        return
+    previous=json.loads(job["progress"]).get("completed_files_all_cycles",0)
+    if type(previous) is not int or not 0<=previous<total:
+        return
+    db.execute("""UPDATE jobs SET due=min(due,?) WHERE name='dubletten-pruefung'
+        AND group_name='analyse' AND state IN ('DONE','WAIT_PROOF')""",(now,))
+
+
 def finish(db, job, state, progress, now):
     if state not in STATES:
         raise ValueError("invalid job outcome")
@@ -486,6 +501,7 @@ def finish(db, job, state, progress, now):
         """, (state, now + delay, failures, now, json.dumps(progress, ensure_ascii=False),
               job["name"]))
         advance_backup_dependency(db,job,state,progress,now)
+        advance_duplicate_dependency(db,job,state,progress,now)
         day = time.strftime("%Y-%m-%d", time.localtime(now))
         db.executemany("""
             INSERT INTO daily_work(day,metric,value) VALUES(?,?,?)
