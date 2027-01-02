@@ -143,6 +143,23 @@ class DurableQueueTests(unittest.TestCase):
         env.return_value=("a"*64,b"synthetic manifest");journal.touch()
         self.assertEqual(scheduler.approved_cleanup_window(self.db,self.clock,self.report_dir,resource_window=True),(None,False))
 
+    def test_safe_abort_can_receive_priority_but_bare_intent_cannot(self):
+        import hashlib
+        env,journal,strict=self.cleanup_fixture()
+        batch=scheduler.genehmigte_dublettencharge
+        pin="a"*64
+        e={"source_role":"NVMe_OS","source":"/synthetic/a.mp4","allocated_bytes":4096,
+           "copy_paths":{"A":"/synthetic/b.mp4","B":"/synthetic/c.mp4"}}
+        intent=(json.dumps({"event":"INTENT","manifest_sha256":pin,"index":0})+"\n").encode()
+        abort=(json.dumps({"event":"SAFE_ABORT","manifest_sha256":pin,"index":0,
+            "reason":"REFERENCE_CHANGED_BEFORE_UNLINK","prior_sha256":hashlib.sha256(intent).hexdigest()})+"\n").encode()
+        journal.touch(mode=0o600)
+        with patch.object(batch,"exact_plan",return_value={"entries":[e]}),patch.object(batch,"read_private",side_effect=lambda p,*a:intent+abort if p==journal else b"synthetic manifest"):
+            row,quiet=scheduler.approved_cleanup_window(self.db,self.clock,self.report_dir,resource_window=True)
+            self.assertEqual(row["name"],"dubletten-ausfuehrung");self.assertFalse(quiet)
+        with patch.object(batch,"exact_plan",return_value={"entries":[e]}),patch.object(batch,"read_private",side_effect=lambda p,*a:intent if p==journal else b"synthetic manifest"):
+            self.assertEqual(scheduler.approved_cleanup_window(self.db,self.clock,self.report_dir,resource_window=True),(None,False))
+
     def test_cleanup_fairness_one_ordinary_slot_then_resume(self):
         self.cleanup_fixture()
         self.tick(lambda n,p:("DONE",p))

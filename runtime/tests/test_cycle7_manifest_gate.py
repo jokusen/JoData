@@ -149,7 +149,7 @@ class StrictSyntheticTests(unittest.TestCase):
                     if mode in ("before","during_hash"):self.assertFalse(receipts)
                     else:
                         self.assertEqual(len(receipts),1)
-                        self.assertEqual([json.loads(line)["event"] for line in receipts[0].read_text().splitlines()],["INTENT"])
+                        self.assertEqual([json.loads(line)["event"] for line in receipts[0].read_text().splitlines()],["INTENT","SAFE_ABORT"])
     def test_strict_real_fixture_full_path(self):self.run_case("success")
     def test_strict_reference_added_during_hash(self):self.run_case("during_hash")
     def test_strict_changed_reference_before_intent(self):self.run_case("before")
